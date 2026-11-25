@@ -9,6 +9,12 @@ final class VideoEncoder {
 
     private var session: VTCompressionSession?
     private let encodeQueue = DispatchQueue(label: "com.axonter.hyperdisplay.encoder", qos: .userInteractive)
+    private let stateLock = NSLock()
+    private let maxInFlight: Int = 2
+    private var inFlightCount: Int = 0
+    private var pendingFrame: (pixelBuffer: CVPixelBuffer, captureTimestampNs: UInt64)?
+    private var sessionGeneration: UInt64 = 1
+    private var isSessionActive: Bool = false
     private var forceKeyframeFlag = false
     private(set) var activeMode: CodecProfileMode = .hevc42210
     private var currentWidth: Int = 0
@@ -51,7 +57,14 @@ final class VideoEncoder {
                 ) {
                     activeMode = mode
                     forceKeyframeFlag = true
-                    onLog?("编码器就绪: \(width)x\(height) @ \(fps)Hz, \(bitrateMbps)Mbps, \(mode.shortLabel), speedPriority=\(prioritizeSpeed)")
+                    stateLock.lock()
+                    sessionGeneration &+= 1
+                    if sessionGeneration == 0 { sessionGeneration = 1 }
+                    inFlightCount = 0
+                    pendingFrame = nil
+                    isSessionActive = true
+                    stateLock.unlock()
+                    onLog?("编码器就绪: \(width)x\(height) @ \(fps)Hz, \(bitrateMbps)Mbps, \(mode.shortLabel), speedPriority=\(prioritizeSpeed), maxInFlight=\(maxInFlight)")
                     return mode
                 }
             }
@@ -81,8 +94,38 @@ final class VideoEncoder {
     }
 
     func encode(pixelBuffer: CVPixelBuffer, captureTimestampNs: UInt64) {
+        var shouldDispatch = false
+        var generation: UInt64 = 0
+
+        stateLock.lock()
+        if isSessionActive {
+            if inFlightCount >= maxInFlight {
+                // Keep only the latest frame while encoder is at its in-flight limit.
+                pendingFrame = (pixelBuffer, captureTimestampNs)
+            } else {
+                inFlightCount += 1
+                generation = sessionGeneration
+                shouldDispatch = true
+            }
+        }
+        stateLock.unlock()
+
+        if shouldDispatch {
+            dispatchEncode(pixelBuffer: pixelBuffer, captureTimestampNs: captureTimestampNs, generation: generation)
+        }
+    }
+
+    private func dispatchEncode(pixelBuffer: CVPixelBuffer, captureTimestampNs: UInt64, generation: UInt64) {
         encodeQueue.async { [weak self] in
-            guard let self, let s = self.session else { return }
+            guard let self else { return }
+            self.stateLock.lock()
+            let valid = self.isSessionActive && self.sessionGeneration == generation
+            self.stateLock.unlock()
+            guard valid, let s = self.session else {
+                self.releaseInFlightSlot(forGeneration: generation)
+                return
+            }
+
             let pts = CMTime(value: Int64(bitPattern: captureTimestampNs), timescale: 1_000_000_000)
             let duration = CMTime(value: 1, timescale: CMTimeScale(max(1, self.currentFPS)))
 
@@ -93,18 +136,45 @@ final class VideoEncoder {
             }
 
             var infoFlags = VTEncodeInfoFlags()
+            let frameRefcon = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: generation))
             let status = VTCompressionSessionEncodeFrame(
                 s,
                 imageBuffer: pixelBuffer,
                 presentationTimeStamp: pts,
                 duration: duration,
                 frameProperties: frameProps,
-                sourceFrameRefcon: nil,
+                sourceFrameRefcon: frameRefcon,
                 infoFlagsOut: &infoFlags
             )
             if status != noErr {
                 self.onLog?("编码帧错误: \(status)")
+                self.releaseInFlightSlot(forGeneration: generation)
             }
+        }
+    }
+
+    private func releaseInFlightSlot(forGeneration generation: UInt64) {
+        var nextFrame: (pixelBuffer: CVPixelBuffer, captureTimestampNs: UInt64)?
+
+        stateLock.lock()
+        if isSessionActive && sessionGeneration == generation {
+            if inFlightCount > 0 {
+                inFlightCount -= 1
+            }
+            if inFlightCount < maxInFlight, let pending = pendingFrame {
+                pendingFrame = nil
+                inFlightCount += 1
+                nextFrame = pending
+            }
+        }
+        stateLock.unlock()
+
+        if let next = nextFrame {
+            dispatchEncode(
+                pixelBuffer: next.pixelBuffer,
+                captureTimestampNs: next.captureTimestampNs,
+                generation: generation
+            )
         }
     }
 
@@ -115,10 +185,18 @@ final class VideoEncoder {
     }
 
     private func invalidateLocked() {
+        stateLock.lock()
+        isSessionActive = false
+        sessionGeneration &+= 1
+        if sessionGeneration == 0 { sessionGeneration = 1 }
+        inFlightCount = 0
+        pendingFrame = nil
+        stateLock.unlock()
+
         if let s = session {
+            session = nil
             VTCompressionSessionCompleteFrames(s, untilPresentationTimeStamp: .invalid)
             VTCompressionSessionInvalidate(s)
-            session = nil
         }
     }
 
@@ -130,15 +208,20 @@ final class VideoEncoder {
         mode: CodecProfileMode,
         prioritizeSpeed: Bool
     ) -> Bool {
+        // Keep Apple's hardware AVE encoder (`ave.hevc`). Do NOT enable
+        // `kVTVideoEncoderSpecification_EnableLowLatencyRateControl`: on Apple Silicon macOS
+        // it routes to `hevc.rtvc`, which fails HEVC Main42210 with -12904/-12915 and
+        // cuts 5.60 MP HEVC Main10 throughput in half with 2x-3x higher latency.
         let spec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: kCFBooleanTrue!,
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: kCFBooleanTrue!
         ]
 
-        let callback: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
-            guard status == noErr, let refcon, let sampleBuffer else { return }
+        let callback: VTCompressionOutputCallback = { refcon, sourceFrameRefcon, status, _, sampleBuffer in
+            guard let refcon else { return }
             let encoder = Unmanaged<VideoEncoder>.fromOpaque(refcon).takeUnretainedValue()
-            encoder.handleEncodedSample(sampleBuffer)
+            let generation = UInt64(UInt(bitPattern: sourceFrameRefcon))
+            encoder.handleOutputCallback(status: status, sampleBuffer: sampleBuffer, generation: generation)
         }
 
         var created: VTCompressionSession?
@@ -197,6 +280,20 @@ final class VideoEncoder {
 
         session = s
         return true
+    }
+
+    private func handleOutputCallback(status: OSStatus, sampleBuffer: CMSampleBuffer?, generation: UInt64) {
+        defer {
+            releaseInFlightSlot(forGeneration: generation)
+        }
+        guard status == noErr, let sampleBuffer else { return }
+
+        stateLock.lock()
+        let active = isSessionActive && sessionGeneration == generation
+        stateLock.unlock()
+        guard active else { return }
+
+        handleEncodedSample(sampleBuffer)
     }
 
     private func handleEncodedSample(_ sampleBuffer: CMSampleBuffer) {

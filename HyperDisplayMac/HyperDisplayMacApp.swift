@@ -61,7 +61,7 @@ struct HyperDisplayMacApp: App {
             }
         } label: {
             HStack(spacing: 4) {
-                Image(systemName: controller.isStreaming ? "ipad.landscape" : "ipad.landscape.slash")
+                Image(systemName: controller.isStreaming ? "ipad.landscape" : "display.trianglebadge.exclamationmark")
                 if controller.isStreaming && controller.actualFPS > 0 {
                     Text("\(Int(controller.actualFPS))Hz")
                         .font(.caption.monospacedDigit())

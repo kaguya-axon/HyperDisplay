@@ -11,6 +11,7 @@ final class VirtualDisplayManager {
 
     func createDisplay(
         name: String,
+        deviceIdentifier: String,
         pixelWidth: Int,
         pixelHeight: Int,
         scaleFactor: Double,
@@ -36,7 +37,7 @@ final class VirtualDisplayManager {
         descriptor.name = name
         descriptor.vendorID = 0x1337
         descriptor.productID = 0x1200
-        descriptor.serialNum = 0x20261121
+        descriptor.serialNum = Self.deterministicSerial(for: deviceIdentifier)
         descriptor.maxPixelsWide = maxW
         descriptor.maxPixelsHigh = maxH
 
@@ -85,5 +86,21 @@ final class VirtualDisplayManager {
         displayID = 0
         currentPixelWidth = 0
         currentPixelHeight = 0
+    }
+
+    func destroyDisplay(ifMatching targetDisplayID: CGDirectDisplayID) {
+        guard targetDisplayID != 0, displayID == targetDisplayID else { return }
+        destroyDisplay()
+    }
+
+    /// Deterministic non-zero 32-bit FNV-1a hash so each iPad model/device gets a distinct,
+    /// stable macOS Display UUID and keeps its own arrangement position.
+    static func deterministicSerial(for identifier: String) -> UInt32 {
+        var hash: UInt32 = 2166136261
+        for byte in identifier.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 16777619
+        }
+        return hash == 0 ? 0x20261121 : hash
     }
 }

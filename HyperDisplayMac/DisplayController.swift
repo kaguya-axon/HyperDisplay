@@ -53,9 +53,28 @@ final class DisplayController: ObservableObject {
     private var controlListenFD: Int32 = -1
     private let controlQueue = DispatchQueue(label: "com.axonter.hyperdisplay.localcontrol")
 
+    // Pipeline lifecycle, generation & programmatic SwiftUI .onChange suppression
+    private var pipelineTask: Task<Void, Never>?
+    private var pipelineGeneration: UInt64 = 0
+    private var recoveryTask: Task<Void, Never>?
+    private var connectedUSBSerial: String = ""
+    private var isScreenAsleep: Bool = false
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var programmaticUpdateDepth: Int = 0
+    private var programmaticResetWorkItem: DispatchWorkItem?
+    private(set) var isApplyingDeviceDefaults: Bool = false
+
     init() {
         refreshPermissions()
         wireCallbacks()
+        setupWorkspaceObservers()
+    }
+
+    deinit {
+        let nc = NSWorkspace.shared.notificationCenter
+        for observer in workspaceObservers {
+            nc.removeObserver(observer)
+        }
     }
 
     func startService() {
@@ -69,12 +88,18 @@ final class DisplayController: ObservableObject {
     func stopService() {
         statsTimer?.invalidate()
         pingTimer?.invalidate()
+        recoveryTask?.cancel()
+        recoveryTask = nil
         if controlListenFD >= 0 {
             Darwin.close(controlListenFD)
             controlListenFD = -1
         }
-        Task {
-            await teardownPipeline()
+        pipelineGeneration &+= 1
+        let previousTask = pipelineTask
+        previousTask?.cancel()
+        pipelineTask = Task { @MainActor [weak self] in
+            await previousTask?.value
+            await self?.teardownPipeline()
         }
         usbClient.stop()
     }
@@ -107,60 +132,83 @@ final class DisplayController: ObservableObject {
 
     func applySettingsAndRestartStream() {
         guard let hello = connectedHello else { return }
-        Task {
-            await startPipeline(for: hello)
-        }
+        schedulePipelineStart(for: hello)
     }
 
     /// Reconfigures capture pixel format & VideoToolbox encoder WITHOUT destroying CGVirtualDisplay,
     /// so windows on the iPad screen stay put during live codec/speed/bitrate switches.
-    func reconfigureEncoderInPlace() {
+    func reconfigureEncoderInPlace(reason: String? = nil) {
         guard isStreaming, let hello = connectedHello, displayManager.displayID != 0 else {
             applySettingsAndRestartStream()
             return
         }
-        Task {
-            let dispID = displayManager.displayID
-            let targetW = displayManager.currentPixelWidth
-            let targetH = displayManager.currentPixelHeight
-            await captureEngine.stop()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        pipelineGeneration &+= 1
+        let gen = pipelineGeneration
+        let previousTask = pipelineTask
+        previousTask?.cancel()
+        pipelineTask = Task { @MainActor [weak self] in
+            await previousTask?.value
+            guard let self, !Task.isCancelled, gen == self.pipelineGeneration else { return }
+            await self.performReconfigureEncoderInPlace(for: hello, generation: gen, reason: reason)
+        }
+    }
 
-            let chosenMode = encoder.configure(
-                width: targetW,
-                height: targetH,
-                fps: targetFPS,
-                bitrateMbps: bitrateMbps,
-                preferredMode: preferredCodecMode,
-                prioritizeSpeed: prioritizeSpeed
-            )
-            let config = StreamConfig(
+    private func performReconfigureEncoderInPlace(for hello: ClientHello, generation gen: UInt64, reason: String?) async {
+        guard connectedHello != nil, displayManager.displayID != 0 else { return }
+        let dispID = displayManager.displayID
+        let targetW = displayManager.currentPixelWidth
+        let targetH = displayManager.currentPixelHeight
+        await captureEngine.stop()
+        guard !Task.isCancelled, gen == self.pipelineGeneration else { return }
+
+        let chosenMode = encoder.configure(
+            width: targetW,
+            height: targetH,
+            fps: targetFPS,
+            bitrateMbps: bitrateMbps,
+            preferredMode: preferredCodecMode,
+            prioritizeSpeed: prioritizeSpeed
+        )
+        let config = StreamConfig(
+            pixelWidth: targetW,
+            pixelHeight: targetH,
+            targetFPS: targetFPS,
+            bitrateMbps: bitrateMbps,
+            codecMode: chosenMode
+        )
+        if let cfgData = try? JSONEncoder().encode(config) {
+            usbClient.enqueueControlPacket(type: .config, payload: cfgData)
+        }
+        usbClient.resetDroppedCount()
+        resetStatsCounters()
+
+        do {
+            try await captureEngine.start(
+                displayID: dispID,
                 pixelWidth: targetW,
                 pixelHeight: targetH,
-                targetFPS: targetFPS,
-                bitrateMbps: bitrateMbps,
+                fps: targetFPS,
                 codecMode: chosenMode
             )
-            if let cfgData = try? JSONEncoder().encode(config) {
-                usbClient.enqueueControlPacket(type: .config, payload: cfgData)
+            guard !Task.isCancelled, gen == self.pipelineGeneration else {
+                await captureEngine.stop()
+                return
             }
-            usbClient.resetDroppedCount()
-            resetStatsCounters()
-
-            let useTenBit = (chosenMode == .hevc42210 || chosenMode == .hevc10)
-            do {
-                try await captureEngine.start(
-                    displayID: dispID,
-                    pixelWidth: targetW,
-                    pixelHeight: targetH,
-                    fps: targetFPS,
-                    useTenBit: useTenBit
-                )
-                activeCodecLabel = chosenMode.shortLabel
-                activeResolutionLabel = "\(targetW) × \(targetH) @ \(targetFPS)Hz"
-                connectionStatus = "已连接 \(hello.chipLabel) — 10Gbps USB 有线输出中"
-                encoder.requestKeyframe()
-            } catch {
-                appendLog("热切换编码器失败: \(error.localizedDescription)")
+            isStreaming = true
+            activeCodecLabel = chosenMode.shortLabel
+            activeResolutionLabel = "\(targetW) × \(targetH) @ \(targetFPS)Hz"
+            connectionStatus = "已连接 \(hello.chipLabel) — 10Gbps USB 有线输出中"
+            encoder.requestKeyframe()
+            if let reason {
+                appendLog("已自动重建截屏流 (\(reason))")
+            }
+        } catch {
+            guard !Task.isCancelled, gen == self.pipelineGeneration else { return }
+            appendLog("热切换编码器失败: \(error.localizedDescription)")
+            if reason != nil, let currentHello = self.connectedHello, isDisplayCurrentlyAwake() {
+                schedulePipelineStart(for: currentHello)
             }
         }
     }
@@ -171,16 +219,109 @@ final class DisplayController: ObservableObject {
     }
 
     func applyPreset(codec: CodecProfileMode, bitrate: Int, fps: Int, speed: Bool) {
-        autoMatchDeviceCodec = false
         let fpsChanged = (targetFPS != fps)
-        preferredCodecMode = codec
-        bitrateMbps = bitrate
-        targetFPS = fps
-        prioritizeSpeed = speed
+        performProgrammaticSettingUpdate {
+            autoMatchDeviceCodec = false
+            preferredCodecMode = codec
+            bitrateMbps = bitrate
+            targetFPS = fps
+            prioritizeSpeed = speed
+        }
         if fpsChanged {
             applySettingsAndRestartStream()
         } else {
             reconfigureEncoderInPlace()
+        }
+    }
+
+    private func performProgrammaticSettingUpdate(_ updates: () -> Void) {
+        programmaticResetWorkItem?.cancel()
+        programmaticUpdateDepth += 1
+        isApplyingDeviceDefaults = true
+        updates()
+        programmaticUpdateDepth -= 1
+        if programmaticUpdateDepth == 0 {
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.programmaticUpdateDepth == 0 else { return }
+                self.isApplyingDeviceDefaults = false
+            }
+            programmaticResetWorkItem = item
+            // Keep suppression active past the next SwiftUI layout / .onChange delivery pass.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1, execute: item)
+        }
+    }
+
+    private func setupWorkspaceObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isScreenAsleep = true
+                    self?.recoveryTask?.cancel()
+                    self?.recoveryTask = nil
+                }
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.isScreenAsleep = true
+                    self?.recoveryTask?.cancel()
+                    self?.recoveryTask = nil
+                }
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isScreenAsleep = false
+                    self.scheduleStreamRecovery(reason: "屏幕唤醒", checkHardwareSleepImmediately: false)
+                }
+            }
+        )
+        workspaceObservers.append(
+            nc.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isScreenAsleep = false
+                    self.scheduleStreamRecovery(reason: "系统唤醒", checkHardwareSleepImmediately: false)
+                }
+            }
+        )
+    }
+
+    private func isDisplayCurrentlyAwake() -> Bool {
+        return !isScreenAsleep && CGDisplayIsAsleep(CGMainDisplayID()) == 0
+    }
+
+    private func scheduleStreamRecovery(reason: String, checkHardwareSleepImmediately: Bool = true) {
+        guard isStreaming, connectedHello != nil, displayManager.displayID != 0 else { return }
+        if checkHardwareSleepImmediately && !isDisplayCurrentlyAwake() {
+            appendLog("屏幕休眠中，等待唤醒后恢复截屏流")
+            return
+        }
+        recoveryTask?.cancel()
+        recoveryTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            guard let self, !Task.isCancelled else { return }
+            guard self.isStreaming, self.connectedHello != nil, self.displayManager.displayID != 0 else { return }
+            guard self.isDisplayCurrentlyAwake() else { return }
+            self.reconfigureEncoderInPlace(reason: reason)
+        }
+    }
+
+    private func schedulePipelineStart(for hello: ClientHello) {
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        pipelineGeneration &+= 1
+        let gen = pipelineGeneration
+        let previousTask = pipelineTask
+        previousTask?.cancel()
+        pipelineTask = Task { @MainActor [weak self] in
+            await previousTask?.value
+            guard let self, !Task.isCancelled, gen == self.pipelineGeneration else { return }
+            await self.startPipeline(for: hello, generation: gen)
         }
     }
 
@@ -216,14 +357,25 @@ final class DisplayController: ObservableObject {
         }
         usbClient.onConnected = { [weak self] dev in
             Task { @MainActor in
+                self?.connectedUSBSerial = dev.serialNumber
                 self?.connectionStatus = "USB 隧道已打通 (#\(dev.deviceID))，等待 iPad 握手..."
             }
         }
         usbClient.onDisconnected = { [weak self] reason in
             Task { @MainActor in
-                self?.connectionStatus = reason
-                self?.connectedHello = nil
-                await self?.teardownPipeline()
+                guard let self else { return }
+                self.connectionStatus = reason
+                self.connectedHello = nil
+                self.connectedUSBSerial = ""
+                self.recoveryTask?.cancel()
+                self.recoveryTask = nil
+                self.pipelineGeneration &+= 1
+                let previousTask = self.pipelineTask
+                previousTask?.cancel()
+                self.pipelineTask = Task { @MainActor [weak self] in
+                    await previousTask?.value
+                    await self?.teardownPipeline()
+                }
             }
         }
         usbClient.onPacketReceived = { [weak self] header, payload in
@@ -238,6 +390,13 @@ final class DisplayController: ObservableObject {
         }
         captureEngine.onError = { [weak self] err in
             Task { @MainActor in self?.appendLog(err) }
+        }
+        captureEngine.onStreamStopped = { [weak self] reason in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.appendLog(reason)
+                self.scheduleStreamRecovery(reason: "截屏流中断恢复", checkHardwareSleepImmediately: true)
+            }
         }
 
         encoder.onLog = { [weak self] msg in
@@ -275,12 +434,19 @@ final class DisplayController: ObservableObject {
             if let hello = try? JSONDecoder().decode(ClientHello.self, from: payload) {
                 Task { @MainActor in
                     self.connectedHello = hello
-                    if self.autoMatchDeviceCodec {
-                        self.preferredCodecMode = hello.supportsHEVC42210 ? .hevc42210 : .hevc10
+                    self.performProgrammaticSettingUpdate {
+                        if self.autoMatchDeviceCodec {
+                            if hello.supportsHEVC42210 {
+                                self.preferredCodecMode = .hevc42210
+                            } else {
+                                self.preferredCodecMode = .hevc10
+                                self.bitrateMbps = 200
+                            }
+                        }
+                        self.targetFPS = hello.maxRefreshRate >= 120 ? 120 : 60
                     }
-                    self.targetFPS = hello.maxRefreshRate >= 120 ? 120 : 60
                     self.appendLog("已握手: \(hello.chipLabel) (\(hello.modelIdentifier)) \(hello.nativePixelWidth)x\(hello.nativePixelHeight) @ \(hello.maxRefreshRate)Hz")
-                    await self.startPipeline(for: hello)
+                    self.schedulePipelineStart(for: hello)
                 }
             }
         case .touchInput:
@@ -302,10 +468,11 @@ final class DisplayController: ObservableObject {
         }
     }
 
-    private func startPipeline(for hello: ClientHello) async {
+    private func startPipeline(for hello: ClientHello, generation gen: UInt64) async {
         await teardownPipeline()
-        refreshPermissions()
+        guard !Task.isCancelled, gen == self.pipelineGeneration else { return }
 
+        refreshPermissions()
         guard screenRecordingGranted else {
             connectionStatus = "缺少「屏幕录制」权限，请先授权后点击重新连接"
             appendLog("缺少屏幕录制权限，无法启动 ScreenCaptureKit")
@@ -314,9 +481,13 @@ final class DisplayController: ObservableObject {
 
         let targetW = max(640, (hello.nativePixelWidth / 2) * 2)
         let targetH = max(480, (hello.nativePixelHeight / 2) * 2)
+        let deviceIdentifier = connectedUSBSerial.isEmpty
+            ? "\(hello.modelIdentifier)-\(targetW)x\(targetH)"
+            : "\(hello.modelIdentifier)-\(connectedUSBSerial)"
 
         guard let dispID = displayManager.createDisplay(
             name: "HyperDisplay \(hello.chipLabel)",
+            deviceIdentifier: deviceIdentifier,
             pixelWidth: targetW,
             pixelHeight: targetH,
             scaleFactor: scaleMultiplier,
@@ -329,6 +500,10 @@ final class DisplayController: ObservableObject {
 
         inputInjector.setDisplayID(dispID)
         try? await Task.sleep(nanoseconds: 350_000_000)
+        guard !Task.isCancelled, gen == self.pipelineGeneration else {
+            displayManager.destroyDisplay(ifMatching: dispID)
+            return
+        }
 
         let chosenMode = encoder.configure(
             width: targetW,
@@ -352,7 +527,6 @@ final class DisplayController: ObservableObject {
 
         usbClient.resetDroppedCount()
         resetStatsCounters()
-        let useTenBit = (chosenMode == .hevc42210 || chosenMode == .hevc10)
 
         do {
             try await captureEngine.start(
@@ -360,17 +534,26 @@ final class DisplayController: ObservableObject {
                 pixelWidth: targetW,
                 pixelHeight: targetH,
                 fps: targetFPS,
-                useTenBit: useTenBit
+                codecMode: chosenMode
             )
+            guard !Task.isCancelled, gen == self.pipelineGeneration else {
+                await captureEngine.stop()
+                displayManager.destroyDisplay(ifMatching: dispID)
+                return
+            }
             isStreaming = true
             activeCodecLabel = chosenMode.shortLabel
             activeResolutionLabel = "\(targetW) × \(targetH) @ \(targetFPS)Hz"
             connectionStatus = "已连接 \(hello.chipLabel) — 10Gbps USB 有线输出中"
             encoder.requestKeyframe()
         } catch {
+            guard !Task.isCancelled, gen == self.pipelineGeneration else {
+                displayManager.destroyDisplay(ifMatching: dispID)
+                return
+            }
             appendLog("启动截屏失败: \(error.localizedDescription)")
             connectionStatus = "截屏启动失败: \(error.localizedDescription)"
-            displayManager.destroyDisplay()
+            displayManager.destroyDisplay(ifMatching: dispID)
         }
     }
 
@@ -494,37 +677,39 @@ final class DisplayController: ObservableObject {
             if cmd.hasPrefix("SET ") {
                 let tokens = cmd.dropFirst(4).split(separator: " ")
                 var needReconfig = false
-                for tok in tokens {
-                    let kv = tok.split(separator: "=", maxSplits: 1)
-                    guard kv.count == 2 else { continue }
-                    let k = String(kv[0]), v = String(kv[1])
-                    switch k {
-                    case "codec":
-                        if let m = CodecProfileMode.fromCLIKey(v), m != self.preferredCodecMode {
-                            self.autoMatchDeviceCodec = false
-                            self.preferredCodecMode = m
-                            needReconfig = true
-                        }
-                    case "speed":
-                        let b = (v == "1" || v.lowercased() == "true")
-                        if b != self.prioritizeSpeed {
-                            self.prioritizeSpeed = b
-                            needReconfig = true
-                        }
-                    case "bitrate":
-                        if let mbps = Int(v), mbps >= 20, mbps <= 1000 {
-                            self.bitrateMbps = mbps
-                            if !needReconfig {
-                                self.encoder.updateBitrate(mbps)
+                self.performProgrammaticSettingUpdate {
+                    for tok in tokens {
+                        let kv = tok.split(separator: "=", maxSplits: 1)
+                        guard kv.count == 2 else { continue }
+                        let k = String(kv[0]), v = String(kv[1])
+                        switch k {
+                        case "codec":
+                            if let m = CodecProfileMode.fromCLIKey(v), m != self.preferredCodecMode {
+                                self.autoMatchDeviceCodec = false
+                                self.preferredCodecMode = m
+                                needReconfig = true
                             }
+                        case "speed":
+                            let b = (v == "1" || v.lowercased() == "true")
+                            if b != self.prioritizeSpeed {
+                                self.prioritizeSpeed = b
+                                needReconfig = true
+                            }
+                        case "bitrate":
+                            if let mbps = Int(v), mbps >= 20, mbps <= 1000 {
+                                self.bitrateMbps = mbps
+                                if !needReconfig {
+                                    self.encoder.updateBitrate(mbps)
+                                }
+                            }
+                        case "resetdrop":
+                            if v == "1" {
+                                self.usbClient.resetDroppedCount()
+                                self.resetStatsCounters()
+                            }
+                        default:
+                            break
                         }
-                    case "resetdrop":
-                        if v == "1" {
-                            self.usbClient.resetDroppedCount()
-                            self.resetStatsCounters()
-                        }
-                    default:
-                        break
                     }
                 }
                 if needReconfig {

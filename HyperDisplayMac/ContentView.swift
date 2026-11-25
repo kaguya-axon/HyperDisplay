@@ -80,7 +80,7 @@ struct ContentView: View {
                 .buttonStyle(.bordered)
                 .help("打开 macOS 显示器排列设置")
 
-                if controller.isStreaming {
+                if controller.connectedHello != nil {
                     Button {
                         controller.applySettingsAndRestartStream()
                     } label: {
@@ -351,6 +351,7 @@ struct ContentView: View {
                     }
                     .labelsHidden()
                     .onChange(of: controller.preferredCodecMode) { _, _ in
+                        guard !controller.isApplyingDeviceDefaults else { return }
                         controller.autoMatchDeviceCodec = false
                         controller.reconfigureEncoderInPlace()
                     }
@@ -361,6 +362,7 @@ struct ContentView: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .onChange(of: controller.prioritizeSpeed) { _, _ in
+                            guard !controller.isApplyingDeviceDefaults else { return }
                             controller.reconfigureEncoderInPlace()
                         }
                 }
@@ -372,6 +374,7 @@ struct ContentView: View {
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: controller.targetFPS) { _, _ in
+                        guard !controller.isApplyingDeviceDefaults else { return }
                         controller.applySettingsAndRestartStream()
                     }
                 }
@@ -384,6 +387,7 @@ struct ContentView: View {
                     }
                     .pickerStyle(.segmented)
                     .onChange(of: controller.scaleMultiplier) { _, _ in
+                        guard !controller.isApplyingDeviceDefaults else { return }
                         controller.applySettingsAndRestartStream()
                     }
                 }

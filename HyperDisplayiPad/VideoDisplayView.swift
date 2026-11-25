@@ -17,7 +17,12 @@ final class VideoDisplayView: UIView {
 
     private var formatDescription: CMVideoFormatDescription?
     private let decodeQueue = DispatchQueue(label: "com.axonter.hyperdisplay.ipad.decode", qos: .userInteractive)
+    private let pendingLock = NSLock()
+    private let maxPendingDecodeFrames = 2
+    private var pendingDecodeCount = 0
+    private var droppingUntilKeyframe = false
     private var lastKeyframeRequestTime: CFTimeInterval = 0
+    private var videoRenderer: AVSampleBufferVideoRenderer?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -33,28 +38,69 @@ final class VideoDisplayView: UIView {
         backgroundColor = .black
         displayLayer.videoGravity = .resizeAspect
         displayLayer.preventsCapture = false
-        if #available(iOS 17.0, *) {
-            displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: false)
-        }
+        let renderer = displayLayer.sampleBufferRenderer
+        videoRenderer = renderer
+        renderer.flush(removingDisplayedImage: false)
     }
 
-    func reset() {
-        decodeQueue.async { [weak self] in
-            guard let self else { return }
-            self.formatDescription = nil
-            DispatchQueue.main.async {
-                if #available(iOS 17.0, *) {
-                    self.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true)
-                } else {
-                    self.displayLayer.flushAndRemoveImage()
-                }
+    func reset(sync: Bool = false) {
+        if sync {
+            decodeQueue.sync {
+                self.resetLocked()
+            }
+        } else {
+            decodeQueue.async { [weak self] in
+                self?.resetLocked()
             }
         }
     }
 
+    private func resetLocked() {
+        formatDescription = nil
+        pendingLock.lock()
+        droppingUntilKeyframe = false
+        pendingLock.unlock()
+        videoRenderer?.flush(removingDisplayedImage: true)
+    }
+
     func enqueueVideoFrame(header: PacketHeader, payload: Data) {
+        let isKeyframe = header.flags.contains(.keyframe)
+        var shouldDrop = false
+        var triggerKeyframe = false
+
+        pendingLock.lock()
+        if isKeyframe {
+            droppingUntilKeyframe = false
+            pendingDecodeCount += 1
+        } else if droppingUntilKeyframe {
+            shouldDrop = true
+            triggerKeyframe = true
+        } else if pendingDecodeCount >= maxPendingDecodeFrames {
+            droppingUntilKeyframe = true
+            shouldDrop = true
+            triggerKeyframe = true
+        } else {
+            pendingDecodeCount += 1
+        }
+        pendingLock.unlock()
+
+        if shouldDrop {
+            if triggerKeyframe {
+                throttledKeyframeRequest()
+            }
+            return
+        }
+
         decodeQueue.async { [weak self] in
-            self?.processVideoFrame(header: header, payload: payload)
+            guard let self else { return }
+            defer {
+                self.pendingLock.lock()
+                if self.pendingDecodeCount > 0 {
+                    self.pendingDecodeCount -= 1
+                }
+                self.pendingLock.unlock()
+            }
+            self.processVideoFrame(header: header, payload: payload)
         }
     }
 
@@ -150,7 +196,7 @@ final class VideoDisplayView: UIView {
             }
         }
 
-        let renderer = displayLayer.sampleBufferRenderer
+        guard let renderer = videoRenderer else { return }
         if renderer.status == .failed {
             let errMsg = renderer.error?.localizedDescription ?? "解码器状态异常"
             renderer.flush()
@@ -201,8 +247,13 @@ final class VideoDisplayView: UIView {
 
     private func throttledKeyframeRequest() {
         let now = CACurrentMediaTime()
-        if now - lastKeyframeRequestTime > 0.5 {
+        pendingLock.lock()
+        let shouldSend = (now - lastKeyframeRequestTime) > 0.5
+        if shouldSend {
             lastKeyframeRequestTime = now
+        }
+        pendingLock.unlock()
+        if shouldSend {
             onRequestKeyframe?()
         }
     }

@@ -279,12 +279,13 @@ final class DisplayViewController: UIViewController {
         }
 
         server.onConfigReceived = { [weak self] cfg in
+            guard let self else { return }
+            // Reset synchronously on decodeQueue before subsequent stream frames are queued.
+            self.videoView.reset(sync: true)
+            self.server.requestKeyframe()
             DispatchQueue.main.async {
-                guard let self else { return }
                 self.currentConfig = cfg
                 self.touchOverlay.updateVideoAspect(pixelWidth: cfg.pixelWidth, pixelHeight: cfg.pixelHeight)
-                self.videoView.reset()
-                self.server.requestKeyframe()
                 self.showHUD(autoHide: true)
             }
         }
