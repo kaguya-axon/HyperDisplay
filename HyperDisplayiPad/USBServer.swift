@@ -2,7 +2,16 @@ import Foundation
 import UIKit
 
 final class USBServer {
+    enum ServerPhase: Equatable, Sendable {
+        case idle
+        case listening
+        case connected
+        case disconnected
+        case bindFailed(Int32)
+    }
+
     var onStatusChanged: ((String, Bool) -> Void)?
+    var onPhaseChanged: ((ServerPhase) -> Void)?
     var onConfigReceived: ((StreamConfig) -> Void)?
     var onVideoFrameReceived: ((PacketHeader, Data) -> Void)?
 
@@ -30,6 +39,7 @@ final class USBServer {
             Darwin.close(listenFD)
             listenFD = -1
         }
+        onPhaseChanged?(.idle)
     }
 
     func sendTouch(_ touch: TouchInputPacket) {
@@ -63,6 +73,8 @@ final class USBServer {
     private func runAcceptLoop() {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
+            let err = errno
+            onPhaseChanged?(.bindFailed(err))
             onStatusChanged?("创建监听 Socket 失败", false)
             return
         }
@@ -83,12 +95,15 @@ final class USBServer {
             }
         }
         guard bindRes == 0, Darwin.listen(fd, 4) == 0 else {
+            let err = errno
             Darwin.close(fd)
-            onStatusChanged?("绑定端口 \(WireConstants.usbPort) 失败 (errno=\(errno))", false)
+            onPhaseChanged?(.bindFailed(err))
+            onStatusChanged?("绑定端口 \(WireConstants.usbPort) 失败 (errno=\(err))", false)
             return
         }
 
         listenFD = fd
+        onPhaseChanged?(.listening)
         onStatusChanged?("等待 Mac 通过 USB-C 线连接 (端口 \(WireConstants.usbPort))...", false)
 
         while isRunning {
@@ -107,6 +122,7 @@ final class USBServer {
             closeClient()
             SocketIO.configureLowLatencySocket(accepted)
             clientFD = accepted
+            onPhaseChanged?(.connected)
             onStatusChanged?("已连接 Mac (USB 隧道)", true)
 
             sendHelloPacket()
@@ -202,6 +218,7 @@ final class USBServer {
 
         if clientFD == fd {
             closeClient()
+            onPhaseChanged?(.disconnected)
             onStatusChanged?("Mac 已断开，等待 USB-C 重连...", false)
         }
     }

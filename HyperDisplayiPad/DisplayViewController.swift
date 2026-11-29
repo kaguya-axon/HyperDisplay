@@ -1,59 +1,87 @@
 import UIKit
 
+/// Thin assembler: permanent video layer + touch overlay + standby page + zero-blur stream controls.
+///
+/// Red lines kept here:
+/// - `videoView` is a permanent singleton `AVSampleBufferDisplayLayer` host, never wrapped / rebuilt.
+/// - `server.onConfigReceived` resets the decoder synchronously on the USB read queue *before*
+///   subsequent frames are enqueued, then requests a keyframe; UI updates hop to main afterwards.
+/// - Nothing above the 120 Hz video uses `UIVisualEffectView` or runs a persistent animation.
 final class DisplayViewController: UIViewController {
     private let videoView = VideoDisplayView()
     private let touchOverlay = TouchOverlayView()
     private let server = USBServer()
+    private let health = StreamHealthMonitor()
 
-    // OLED standby landing overlay
-    private let standbyContainer = UIView()
-    private let glowLayer = CAGradientLayer()
-    private let pulseDot = UIView()
-    private let waitingTitle = UILabel()
-    private let waitingSubtitle = UILabel()
-    private let specBadgeLabel = UILabel()
-
-    // Floating Dynamic Pill HUD
-    private let hudContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
-    private let hudDot = UIView()
-    private let hudLabel = UILabel()
+    private let standbyView = StandbyView()
+    private let controls = StreamControlsView()
+    private let coachMarks = CoachMarksView()
+    private let gestureGuide = GestureGuideView()
 
     private var displayLink: CADisplayLink?
+    private var isDisplayLinkHighRate = false
     private var statsTimer: Timer?
     private let statsLock = NSLock()
     private var receivedFrames = 0
     private var receivedBytes = 0
+
     private var currentConfig: StreamConfig?
-    private var hudVisible = false
-    private var hudHideWorkItem: DispatchWorkItem?
-    private var lastErrorText: String?
+    private var serverPhase: USBServer.ServerPhase = .idle
+    private var isConnected = false
+    private var sessionHasVideo = false
+    private var userPaused = false
+    private var hadConnection = false
+    private var hasAnnouncedPencil = false
+    private var isStreamingUI = false
+
+    private let modelIdentifier = DisplayViewController.readModelIdentifier()
+    private lazy var marketingName = DeviceProfile.marketingName(modelIdentifier: modelIdentifier)
+
+    private static let degradedMessage = "画面暂停或异常 · 轻点刷新"
+
+    // MARK: System chrome
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
 
+    /// While streaming, the first edge swipe only reveals the system indicator instead of
+    /// backgrounding the app (which would kill the stream).
+    override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge {
+        isStreamingUI ? .all : []
+    }
+
+    /// The hello always reports landscape pixels, so the live picture is locked to landscape.
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        isStreamingUI ? .landscape : .all
+    }
+
+    // MARK: Lifecycle
+
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .black
+        view.backgroundColor = HDTheme.void
+        // Keep the app alive & foreground so plug-and-play reconnect works.
         UIApplication.shared.isIdleTimerDisabled = true
+        UIDevice.current.isBatteryMonitoringEnabled = true
 
-        setupVideoAndTouch()
-        setupStandbyUI()
-        setupFloatingHUD()
-        setupProMotionDisplayLink()
+        installViews()
+        wireTouchOverlay()
+        wireChrome()
+        wireHealth()
+        setupDisplayLink()
         setupServer()
         startStatsTimer()
 
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleWillEnterForeground),
-            name: UIApplication.willEnterForegroundNotification,
-            object: nil
-        )
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(handleWillEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleBatteryStateChanged), name: UIDevice.batteryStateDidChangeNotification, object: nil)
+
+        updatePresentation()
     }
 
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        glowLayer.frame = standbyContainer.bounds
+    override func viewIsAppearing(_ animated: Bool) {
+        super.viewIsAppearing(animated)
+        updateCapabilityText()
     }
 
     deinit {
@@ -62,231 +90,107 @@ final class DisplayViewController: UIViewController {
         server.stop()
     }
 
-    private func setupVideoAndTouch() {
-        videoView.translatesAutoresizingMaskIntoConstraints = false
-        touchOverlay.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(videoView)
-        view.addSubview(touchOverlay)
+    // MARK: Assembly
 
-        NSLayoutConstraint.activate([
-            videoView.topAnchor.constraint(equalTo: view.topAnchor),
-            videoView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            videoView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            videoView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+    private func installViews() {
+        // Order matters: video → touch → standby → controls → one-time / modal layers.
+        for subview in [videoView, touchOverlay, standbyView, controls, coachMarks, gestureGuide] as [UIView] {
+            subview.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(subview)
+            NSLayoutConstraint.activate([
+                subview.topAnchor.constraint(equalTo: view.topAnchor),
+                subview.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                subview.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                subview.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            ])
+        }
+        controls.setDevice(title: marketingName)
+        gestureGuide.setFooter("诊断信息 · USB 端口 \(WireConstants.usbPort) · \(modelIdentifier)")
+    }
 
-            touchOverlay.topAnchor.constraint(equalTo: view.topAnchor),
-            touchOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            touchOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            touchOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
-
+    private func wireTouchOverlay() {
         touchOverlay.onTouchInput = { [weak self] input in
             self?.server.sendTouch(input)
         }
         touchOverlay.onToggleHUD = { [weak self] in
-            self?.toggleHUD()
+            self?.controls.toggleFromGesture()
+        }
+        touchOverlay.onInputModeChanged = { [weak self] mode in
+            guard let self else { return }
+            self.controls.setInputMode(mode)
+            self.controls.toast.show("输入模式：\(mode.displayTitle)")
+        }
+        touchOverlay.onPencilDetected = { [weak self] in
+            guard let self, self.isStreamingUI, !self.hasAnnouncedPencil else { return }
+            self.hasAnnouncedPencil = true
+            self.controls.toast.show("Apple Pencil 已就绪")
         }
         videoView.onRequestKeyframe = { [weak self] in
             self?.server.requestKeyframe()
         }
-        videoView.onDecodeError = { [weak self] msg in
+        videoView.onDecodeError = { [weak self] message in
             DispatchQueue.main.async {
-                self?.lastErrorText = msg
+                self?.health.recordDecodeError(message)
             }
         }
     }
 
-    private func setupStandbyUI() {
-        standbyContainer.translatesAutoresizingMaskIntoConstraints = false
-        standbyContainer.backgroundColor = .black
-        standbyContainer.isUserInteractionEnabled = false
-        view.addSubview(standbyContainer)
-        NSLayoutConstraint.activate([
-            standbyContainer.topAnchor.constraint(equalTo: view.topAnchor),
-            standbyContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            standbyContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            standbyContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor)
-        ])
+    private func wireChrome() {
+        standbyView.onResume = { [weak self] in self?.resumeConnection() }
+        standbyView.onShowGestureGuide = { [weak self] in self?.gestureGuide.present() }
 
-        // Subtle OLED ambient radial gradient
-        glowLayer.type = .radial
-        glowLayer.colors = [
-            UIColor.systemCyan.withAlphaComponent(0.16).cgColor,
-            UIColor.systemBlue.withAlphaComponent(0.05).cgColor,
-            UIColor.clear.cgColor
-        ]
-        glowLayer.startPoint = CGPoint(x: 0.5, y: 0.45)
-        glowLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
-        standbyContainer.layer.addSublayer(glowLayer)
-
-        // Device connection diagram
-        let iconRow = UIStackView()
-        iconRow.axis = .horizontal
-        iconRow.alignment = .center
-        iconRow.spacing = 22
-        let symCfg = UIImage.SymbolConfiguration(pointSize: 38, weight: .light)
-        let macImg = UIImageView(image: UIImage(systemName: "laptopcomputer", withConfiguration: symCfg))
-        macImg.tintColor = .white.withAlphaComponent(0.85)
-        let cableImg = UIImageView(image: UIImage(systemName: "bolt.horizontal.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 22, weight: .medium)))
-        cableImg.tintColor = .systemCyan
-        let ipadImg = UIImageView(image: UIImage(systemName: "ipad.landscape", withConfiguration: symCfg))
-        ipadImg.tintColor = .white
-        iconRow.addArrangedSubview(macImg)
-        iconRow.addArrangedSubview(cableImg)
-        iconRow.addArrangedSubview(ipadImg)
-
-        waitingTitle.text = "HyperDisplay"
-        waitingTitle.font = .systemFont(ofSize: 34, weight: .bold)
-        waitingTitle.textColor = .white
-
-        // Status pill row
-        let statusRow = UIStackView()
-        statusRow.axis = .horizontal
-        statusRow.alignment = .center
-        statusRow.spacing = 8
-
-        pulseDot.backgroundColor = .systemCyan
-        pulseDot.layer.cornerRadius = 4.5
-        pulseDot.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            pulseDot.widthAnchor.constraint(equalToConstant: 9),
-            pulseDot.heightAnchor.constraint(equalToConstant: 9)
-        ])
-        let pulse = CABasicAnimation(keyPath: "opacity")
-        pulse.fromValue = 1.0
-        pulse.toValue = 0.25
-        pulse.duration = 1.1
-        pulse.autoreverses = true
-        pulse.repeatCount = .infinity
-        pulseDot.layer.add(pulse, forKey: "pulse")
-
-        waitingSubtitle.text = "等待 Mac 通过 USB-C 线连接..."
-        waitingSubtitle.font = .systemFont(ofSize: 16, weight: .medium)
-        waitingSubtitle.textColor = UIColor.white.withAlphaComponent(0.75)
-
-        statusRow.addArrangedSubview(pulseDot)
-        statusRow.addArrangedSubview(waitingSubtitle)
-
-        // Hardware capability badge
-        let screen = UIScreen.main
-        let w = Int(max(screen.nativeBounds.width, screen.nativeBounds.height).rounded())
-        let h = Int(min(screen.nativeBounds.width, screen.nativeBounds.height).rounded())
-        let fps = screen.maximumFramesPerSecond
-        specBadgeLabel.text = "  \(w) × \(h) · \(fps)Hz ProMotion · USB 10Gbps Direct  "
-        specBadgeLabel.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
-        specBadgeLabel.textColor = .systemCyan
-        specBadgeLabel.backgroundColor = UIColor.systemCyan.withAlphaComponent(0.12)
-        specBadgeLabel.layer.cornerRadius = 12
-        specBadgeLabel.clipsToBounds = true
-        specBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
-        specBadgeLabel.heightAnchor.constraint(equalToConstant: 28).isActive = true
-
-        // Gesture hints footer
-        let hints = UILabel()
-        hints.text = "单指滑=自然滚动 · 停顿拖=拖拽 · 长按/双指点=右键 · 三指滑=桌面/调度中心 · 三指轻点=状态栏 · Apple Pencil 悬停压感"
-        hints.font = .systemFont(ofSize: 12, weight: .regular)
-        hints.textColor = UIColor.white.withAlphaComponent(0.45)
-        hints.textAlignment = .center
-        hints.numberOfLines = 2
-        hints.translatesAutoresizingMaskIntoConstraints = false
-
-        let centerStack = UIStackView(arrangedSubviews: [iconRow, waitingTitle, statusRow, specBadgeLabel])
-        centerStack.axis = .vertical
-        centerStack.alignment = .center
-        centerStack.spacing = 16
-        centerStack.setCustomSpacing(8, after: waitingTitle)
-        centerStack.translatesAutoresizingMaskIntoConstraints = false
-        standbyContainer.addSubview(centerStack)
-        standbyContainer.addSubview(hints)
-
-        NSLayoutConstraint.activate([
-            centerStack.centerXAnchor.constraint(equalTo: standbyContainer.centerXAnchor),
-            centerStack.centerYAnchor.constraint(equalTo: standbyContainer.centerYAnchor, constant: -16),
-            hints.bottomAnchor.constraint(equalTo: standbyContainer.safeAreaLayoutGuide.bottomAnchor, constant: -20),
-            hints.leadingAnchor.constraint(equalTo: standbyContainer.leadingAnchor, constant: 32),
-            hints.trailingAnchor.constraint(equalTo: standbyContainer.trailingAnchor, constant: -32)
-        ])
+        controls.onRefresh = { [weak self] in self?.refreshPicture() }
+        controls.onCycleInputMode = { [weak self] in
+            guard let self else { return }
+            self.touchOverlay.inputMode = self.touchOverlay.inputMode.next
+        }
+        controls.onShowGuide = { [weak self] in self?.gestureGuide.present() }
+        controls.onDisconnect = { [weak self] in self?.disconnectByUser() }
+        controls.setInputMode(touchOverlay.inputMode)
     }
 
-    private func setupFloatingHUD() {
-        hudContainer.layer.cornerRadius = 16
-        hudContainer.clipsToBounds = true
-        hudContainer.alpha = 0
-        hudContainer.layer.borderWidth = 0.8
-        hudContainer.layer.borderColor = UIColor.white.withAlphaComponent(0.16).cgColor
-        hudContainer.translatesAutoresizingMaskIntoConstraints = false
-
-        hudDot.backgroundColor = .systemGreen
-        hudDot.layer.cornerRadius = 4
-        hudDot.translatesAutoresizingMaskIntoConstraints = false
-
-        hudLabel.font = .monospacedSystemFont(ofSize: 12.5, weight: .semibold)
-        hudLabel.textColor = .white
-        hudLabel.text = "USB 已连接"
-        hudLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        let stack = UIStackView(arrangedSubviews: [hudDot, hudLabel])
-        stack.axis = .horizontal
-        stack.alignment = .center
-        stack.spacing = 8
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        hudContainer.contentView.addSubview(stack)
-        view.addSubview(hudContainer)
-
-        NSLayoutConstraint.activate([
-            hudDot.widthAnchor.constraint(equalToConstant: 8),
-            hudDot.heightAnchor.constraint(equalToConstant: 8),
-            hudContainer.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
-            hudContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            stack.topAnchor.constraint(equalTo: hudContainer.contentView.topAnchor, constant: 7),
-            stack.bottomAnchor.constraint(equalTo: hudContainer.contentView.bottomAnchor, constant: -7),
-            stack.leadingAnchor.constraint(equalTo: hudContainer.contentView.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: hudContainer.contentView.trailingAnchor, constant: -14)
-        ])
+    private func wireHealth() {
+        health.onStateChanged = { [weak self] state in
+            self?.handleHealth(state)
+        }
     }
 
-    private func setupProMotionDisplayLink() {
+    // MARK: Display link (60 Hz in standby, 120 Hz once a Mac connects)
+
+    private func setupDisplayLink() {
         let link = CADisplayLink(target: self, selector: #selector(onDisplayTick))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         link.add(to: .main, forMode: .common)
-        self.displayLink = link
+        displayLink = link
+        isDisplayLinkHighRate = false
+    }
+
+    private func setDisplayLinkHighRate(_ high: Bool) {
+        guard let link = displayLink, high != isDisplayLinkHighRate else { return }
+        isDisplayLinkHighRate = high
+        link.preferredFrameRateRange = high
+            ? CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
+            : CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
     }
 
     @objc private func onDisplayTick() {}
 
-    @objc private func handleWillEnterForeground() {
-        videoView.reset()
-        server.requestKeyframe()
-    }
+    // MARK: Server
 
     private func setupServer() {
-        server.onStatusChanged = { [weak self] text, connected in
+        server.onPhaseChanged = { [weak self] phase in
             DispatchQueue.main.async {
-                guard let self else { return }
-                self.waitingSubtitle.text = text
-                UIView.animate(withDuration: 0.25) {
-                    self.standbyContainer.alpha = connected ? 0 : 1
-                }
-                if !connected {
-                    self.videoView.reset()
-                    self.hudVisible = false
-                    UIView.animate(withDuration: 0.2) { self.hudContainer.alpha = 0 }
-                } else {
-                    self.lastErrorText = nil
-                    self.showHUD(autoHide: true)
-                }
+                self?.handleServerPhase(phase)
             }
         }
 
         server.onConfigReceived = { [weak self] cfg in
             guard let self else { return }
-            // Reset synchronously on decodeQueue before subsequent stream frames are queued.
+            // RED LINE: synchronous decoder reset on the read queue before later frames are queued.
             self.videoView.reset(sync: true)
             self.server.requestKeyframe()
             DispatchQueue.main.async {
-                self.currentConfig = cfg
-                self.touchOverlay.updateVideoAspect(pixelWidth: cfg.pixelWidth, pixelHeight: cfg.pixelHeight)
-                self.showHUD(autoHide: true)
+                self.handleConfig(cfg)
             }
         }
 
@@ -302,55 +206,222 @@ final class DisplayViewController: UIViewController {
         server.start()
     }
 
-    private func startStatsTimer() {
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.statsLock.lock()
-            let f = self.receivedFrames
-            let b = self.receivedBytes
-            self.receivedFrames = 0
-            self.receivedBytes = 0
-            self.statsLock.unlock()
+    private func handleServerPhase(_ phase: USBServer.ServerPhase) {
+        serverPhase = phase
+        switch phase {
+        case .connected:
+            userPaused = false
+            isConnected = true
+            sessionHasVideo = false
+            hadConnection = true
+            health.setConnected(true)
+            touchOverlay.resetSessionInputState()
+        case .disconnected, .idle:
+            if isConnected {
+                endSession()
+            }
+        case .listening, .bindFailed:
+            break
+        }
+        updatePresentation()
+    }
 
-            if f > 0 {
-                let mbps = Double(b) * 8.0 / 1_000_000.0
-                let cfgText = self.currentConfig.map {
-                    "\($0.pixelWidth)×\($0.pixelHeight) · \($0.codecMode.shortLabel)"
-                } ?? "USB"
-                let errSuffix = self.lastErrorText.map { " · ERR: \($0)" } ?? ""
-                self.hudDot.backgroundColor = f >= 100 ? .systemGreen : .systemCyan
-                self.hudLabel.text = String(format: "%d FPS · %.1f Mbps · %@%@", f, mbps, cfgText, errSuffix)
+    private func handleConfig(_ cfg: StreamConfig) {
+        currentConfig = cfg
+        touchOverlay.updateVideoAspect(pixelWidth: cfg.pixelWidth, pixelHeight: cfg.pixelHeight)
+        controls.setCodec(cfg.codecMode.shortLabel)
+        health.recordStreamReset()
+    }
+
+    private func endSession() {
+        isConnected = false
+        sessionHasVideo = false
+        currentConfig = nil
+        health.setConnected(false)
+        videoView.reset()
+        videoView.alpha = 1
+        touchOverlay.resetSessionInputState()
+        controls.setDegraded(nil)
+    }
+
+    // MARK: Stream health (stall / decode error self-healing UI)
+
+    private func handleHealth(_ state: StreamHealthMonitor.StreamHealthState) {
+        switch state {
+        case .live:
+            let isFirstFrame = isConnected && !sessionHasVideo
+            if isConnected {
+                sessionHasVideo = true
+            }
+            setVideoDimmed(false)
+            controls.setDegraded(nil)
+            updatePresentation()
+            if isFirstFrame {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                    guard let self, self.isStreamingUI else { return }
+                    self.coachMarks.presentIfNeeded()
+                }
+            }
+        case .stalled, .error:
+            // Covers f == 0 ticks and decode errors: keep the last frame but signal it is stale.
+            if sessionHasVideo {
+                setVideoDimmed(true)
+                controls.setDegraded(Self.degradedMessage)
+            }
+            updatePresentation()
+        case .awaitingFirstFrame, .idle:
+            updatePresentation()
+        }
+    }
+
+    private func setVideoDimmed(_ dimmed: Bool) {
+        let target: CGFloat = dimmed ? 0.6 : 1.0
+        guard abs(videoView.alpha - target) > 0.01 else { return }
+        HDMotion.fade(0.3) { self.videoView.alpha = target }
+    }
+
+    private func startStatsTimer() {
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.statsTick()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        statsTimer = timer
     }
 
-    private func toggleHUD() {
-        if hudVisible {
-            hudHideWorkItem?.cancel()
-            hudVisible = false
-            UIView.animate(withDuration: 0.2) { self.hudContainer.alpha = 0 }
+    private func statsTick() {
+        statsLock.lock()
+        let frames = receivedFrames
+        let bytes = receivedBytes
+        receivedFrames = 0
+        receivedBytes = 0
+        statsLock.unlock()
+
+        health.recordTick(frames: frames, bytes: bytes)
+        if isStreamingUI {
+            controls.updateStats(fps: frames, mbps: Double(bytes) * 8.0 / 1_000_000.0)
+        }
+    }
+
+    // MARK: User intents
+
+    private func refreshPicture() {
+        videoView.reset(sync: false)
+        server.requestKeyframe()
+        health.recordStreamReset()
+    }
+
+    /// "断开": stop listening so the Mac's 1s auto-reconnect cannot immediately re-attach.
+    private func disconnectByUser() {
+        userPaused = true
+        server.stop()
+        if isConnected {
+            endSession()
+        }
+        updatePresentation()
+    }
+
+    private func resumeConnection() {
+        userPaused = false
+        server.start()
+        updatePresentation()
+    }
+
+    @objc private func handleWillEnterForeground() {
+        videoView.reset()
+        server.requestKeyframe()
+        if isConnected {
+            health.recordStreamReset()
+        }
+    }
+
+    @objc private func handleBatteryStateChanged() {
+        updatePresentation()
+    }
+
+    // MARK: Presentation
+
+    private func updatePresentation() {
+        let streaming = isConnected && sessionHasVideo
+
+        standbyView.update(standbyModel())
+        // Hidden standby = isHidden + timers/animations stopped (no idle work behind the stream).
+        standbyView.setActive(!streaming)
+        controls.setStreaming(streaming)
+        if !streaming {
+            coachMarks.dismissWithoutCompleting()
+            setVideoDimmed(false)
+        }
+        setDisplayLinkHighRate(isConnected)
+
+        if streaming != isStreamingUI {
+            isStreamingUI = streaming
+            setNeedsUpdateOfScreenEdgesDeferringSystemGestures()
+            setNeedsUpdateOfSupportedInterfaceOrientations()
+            setNeedsUpdateOfHomeIndicatorAutoHidden()
+        }
+    }
+
+    private func standbyModel() -> StandbyView.Model {
+        var model = StandbyView.Model()
+        let battery = UIDevice.current.batteryState
+        model.cablePowered = (battery == .charging || battery == .full)
+
+        if userPaused {
+            model.link = .paused
+        } else if case .bindFailed(let code) = serverPhase {
+            model.link = .failed(code)
+        } else if isConnected {
+            model.link = .connected
+        } else if hadConnection {
+            model.link = .disconnected
         } else {
-            showHUD(autoHide: true)
+            model.link = .waiting
         }
+
+        if isConnected && !sessionHasVideo {
+            switch health.state {
+            case .stalled:
+                model.videoHint = "Mac 尚未输出画面（可能已暂停或休眠）"
+            case .error:
+                model.videoHint = "画面解码异常 · 正在请求关键帧"
+            default:
+                model.videoHint = nil
+            }
+        }
+        return model
     }
 
-    private func showHUD(autoHide: Bool) {
-        hudHideWorkItem?.cancel()
-        hudVisible = true
-        UIView.animate(withDuration: 0.22) { self.hudContainer.alpha = 1 }
-        if autoHide {
-            scheduleHUDAutoHide()
+    private func updateCapabilityText() {
+        guard let screen = hostScreen() else {
+            standbyView.setCapabilityText("\(marketingName) · 120 Hz")
+            return
         }
+        let native = screen.nativeBounds
+        let w = Int(max(native.width, native.height).rounded())
+        let h = Int(min(native.width, native.height).rounded())
+        standbyView.setCapabilityText("\(marketingName) · \(w) × \(h) · \(screen.maximumFramesPerSecond) Hz")
     }
 
-    private func scheduleHUDAutoHide() {
-        hudHideWorkItem?.cancel()
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.hudVisible = false
-            UIView.animate(withDuration: 0.35) { self.hudContainer.alpha = 0 }
+    /// Replaces deprecated `UIScreen.main`: the hosting window scene's screen, then any connected scene.
+    private func hostScreen() -> UIScreen? {
+        if let screen = view.window?.windowScene?.screen {
+            return screen
         }
-        hudHideWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: item)
+        return UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?
+            .screen
+    }
+
+    private static func readModelIdentifier() -> String {
+        var sysInfo = utsname()
+        uname(&sysInfo)
+        return withUnsafePointer(to: &sysInfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) {
+                String(cString: $0)
+            }
+        }
     }
 }

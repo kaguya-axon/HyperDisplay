@@ -7,7 +7,7 @@ import AVFoundation
 /// - Single tap / double tap / triple tap -> left click (clickCount 1/2/3)
 /// - Single-finger drag immediately -> natural pixel-smooth scrolling with 120Hz momentum inertia
 /// - Hold ~0.22s then drag (or double-tap & hold drag) -> left-button drag (windows, text selection)
-/// - Hold still ~0.50s -> right-click context menu (with subtle haptic/ring cue)
+/// - Hold still ~0.55s -> right-click context menu (with subtle haptic/ring cue)
 /// - Two-finger tap -> right click
 /// - Two-finger pinch -> zoom (Cmd + / Cmd -)
 /// - Two-finger pan -> precision scroll
@@ -20,10 +20,35 @@ import AVFoundation
 /// - Touch down / drag / up -> direct precision left click / drag / drawing with hardware pressure
 /// - Pencil Pro squeeze or Pencil 2 double-tap -> right click at hover/last point
 final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
+    enum TouchInputMode: Int, CaseIterable, Sendable {
+        case all
+        case pencilOnly
+        case displayLocked
+
+        var title: String {
+            switch self {
+            case .all: return "触控 + 笔"
+            case .pencilOnly: return "仅 Apple Pencil"
+            case .displayLocked: return "锁定触控"
+            }
+        }
+    }
+
     var onTouchInput: ((TouchInputPacket) -> Void)?
     var onToggleHUD: (() -> Void)?
+    var onInputModeChanged: ((TouchInputMode) -> Void)?
+    var onPencilDetected: (() -> Void)?
+
+    var inputMode: TouchInputMode = .all {
+        didSet {
+            guard oldValue != inputMode else { return }
+            cancelActiveInteractionsForModeChange()
+            onInputModeChanged?(inputMode)
+        }
+    }
 
     private var videoAspectSize: CGSize = CGSize(width: 2420, height: 1668)
+    private var hasReportedPencilInSession = false
 
     // Finger state machine
     private enum FingerMode {
@@ -82,12 +107,39 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
         videoAspectSize = CGSize(width: CGFloat(pixelWidth), height: CGFloat(pixelHeight))
     }
 
+    func resetSessionInputState() {
+        hasReportedPencilInSession = false
+        cancelActiveInteractionsForModeChange()
+    }
+
+    private func notifyPencilDetectedIfNeeded() {
+        guard !hasReportedPencilInSession else { return }
+        hasReportedPencilInSession = true
+        onPencilDetected?()
+    }
+
+    private func cancelActiveInteractionsForModeChange() {
+        stopMomentumScroll()
+        cancelFingerTimers()
+        if let pencil = activePencil {
+            let (nx, ny) = normalizedVideoPoint(pencil.location(in: self))
+            activePencil = nil
+            onTouchInput?(TouchInputPacket(kind: .leftUp, normX: nx, normY: ny, isPencil: true))
+        }
+        if fingerMode == .dragging, let f = primaryFinger {
+            let (nx, ny) = normalizedVideoPoint(f.location(in: self))
+            onTouchInput?(TouchInputPacket(kind: .leftUp, normX: nx, normY: ny))
+        }
+        primaryFinger = nil
+        fingerMode = .idle
+    }
+
     private func commonInit() {
         isMultipleTouchEnabled = true
         backgroundColor = .clear
 
         feedbackRing.fillColor = UIColor.clear.cgColor
-        feedbackRing.strokeColor = UIColor.systemCyan.withAlphaComponent(0.85).cgColor
+        feedbackRing.strokeColor = UIColor(white: 0.92, alpha: 0.85).cgColor
         feedbackRing.lineWidth = 2.5
         feedbackRing.opacity = 0
         layer.addSublayer(feedbackRing)
@@ -160,9 +212,11 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         stopMomentumScroll()
+        guard inputMode != .displayLocked else { return }
 
         // 1. Apple Pencil gets dedicated immediate precision control with pressure.
         if let pencil = touches.first(where: { $0.type == .pencil }) {
+            notifyPencilDetectedIfNeeded()
             cancelFingerTimers()
             activePencil = pencil
             let pt = pencil.location(in: self)
@@ -182,6 +236,8 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
             ))
             return
         }
+
+        guard inputMode == .all else { return }
 
         // 2. Finger touches
         let fingerTouches = (event?.allTouches ?? touches).filter { $0.type != .pencil && $0.phase != .ended && $0.phase != .cancelled }
@@ -223,7 +279,7 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
             guard hypot(cur.x - self.fingerStartPoint.x, cur.y - self.fingerStartPoint.y) < 12 else { return }
             self.fingerMode = .dragging
             self.hapticLight.impactOccurred()
-            self.showFeedbackRing(at: cur, color: .systemCyan)
+            self.showFeedbackRing(at: cur, color: UIColor(white: 0.92, alpha: 0.85))
             let (nx, ny) = self.normalizedVideoPoint(cur)
             self.onTouchInput?(TouchInputPacket(kind: .leftDown, normX: nx, normY: ny, clickCount: 1))
         }
@@ -248,6 +304,8 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard inputMode != .displayLocked else { return }
+
         // 1. Apple Pencil high-rate coalesced tracking (240Hz -> 120Hz smooth strokes)
         if let pencil = activePencil, touches.contains(pencil) {
             let pt = pencil.location(in: self)
@@ -257,6 +315,8 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
             onTouchInput?(TouchInputPacket(kind: .leftDragged, normX: nx, normY: ny, pressure: p, isPencil: true))
             return
         }
+
+        guard inputMode == .all else { return }
 
         // 2. Finger move
         guard let finger = primaryFinger, touches.contains(finger) else { return }
@@ -430,7 +490,9 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
     // MARK: - Hover, Pencil Pro Squeeze/Double-Tap & Multi-Touch Gestures
 
     @objc private func handleHover(_ gesture: UIHoverGestureRecognizer) {
+        guard inputMode != .displayLocked else { return }
         guard gesture.state == .began || gesture.state == .changed else { return }
+        notifyPencilDetectedIfNeeded()
         let pt = gesture.location(in: self)
         lastPencilHoverPoint = pt
         let (nx, ny) = normalizedVideoPoint(pt)
@@ -451,6 +513,8 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
     }
 
     private func firePencilContextAction() {
+        guard inputMode != .displayLocked else { return }
+        notifyPencilDetectedIfNeeded()
         let pt = lastPencilHoverPoint ?? CGPoint(x: bounds.midX, y: bounds.midY)
         let (nx, ny) = normalizedVideoPoint(pt)
         hapticMedium.impactOccurred()
@@ -459,6 +523,7 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
     }
 
     @objc private func handleTwoFingerTap(_ gesture: UITapGestureRecognizer) {
+        guard inputMode == .all else { return }
         let pt = gesture.location(in: self)
         let (nx, ny) = normalizedVideoPoint(pt)
         hapticLight.impactOccurred()
@@ -471,6 +536,7 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
     }
 
     @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        guard inputMode != .displayLocked else { return }
         if gesture.state == .began {
             lastPinchScale = gesture.scale
             return
@@ -487,6 +553,7 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
     }
 
     @objc private func handleTwoFingerPan(_ gesture: UIPanGestureRecognizer) {
+        guard inputMode != .displayLocked else { return }
         let pt = gesture.location(in: self)
         if gesture.state == .began {
             stopMomentumScroll()
@@ -502,6 +569,7 @@ final class TouchOverlayView: UIView, UIPencilInteractionDelegate {
     }
 
     @objc private func handleThreeFingerPan(_ gesture: UIPanGestureRecognizer) {
+        guard inputMode != .displayLocked else { return }
         let pt = gesture.location(in: self)
         if gesture.state == .began {
             threeFingerStartPoint = pt

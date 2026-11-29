@@ -35,9 +35,9 @@ public enum CodecProfileMode: UInt8, CaseIterable, Identifiable, Codable, Sendab
 
     public var displayName: String {
         switch self {
-        case .hevc42210: return "HEVC 4:2:2 10-bit (M4 极致锐利)"
-        case .hevc10: return "HEVC 4:2:0 10-bit (M1/M4 通用)"
-        case .hevc8: return "HEVC 8-bit (最低延迟/兼容)"
+        case .hevc42210: return "HEVC 4:2:2 10-bit"
+        case .hevc10: return "HEVC 4:2:0 10-bit"
+        case .hevc8: return "HEVC 8-bit（兼容）"
         }
     }
 
@@ -95,10 +95,7 @@ public struct ClientHello: Codable, Sendable {
     }
 
     public var chipLabel: String {
-        if modelIdentifier.hasPrefix("iPad16,") { return "M4 iPad Pro" }
-        if modelIdentifier.hasPrefix("iPad14,") { return "M2 iPad Pro" }
-        if modelIdentifier.hasPrefix("iPad13,") { return "M1 iPad Pro" }
-        return modelIdentifier
+        DeviceProfile.marketingName(modelIdentifier: modelIdentifier)
     }
 }
 
