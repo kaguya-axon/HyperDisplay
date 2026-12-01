@@ -43,6 +43,9 @@ final class DisplayTopologyMonitor {
     }
 
     struct DisplayRect: Identifiable, Equatable, Sendable {
+        enum Kind: Sendable, Equatable { case builtin, external, hyperDisplayIPad }
+        var kind: Kind = .external
+        var externalUUID: String?
         let id: CGDirectDisplayID
         let name: String
         let bounds: CGRect
@@ -61,6 +64,8 @@ final class DisplayTopologyMonitor {
     private(set) var virtualDisplayID: CGDirectDisplayID = 0
     private(set) var virtualEdge: RelativeEdge? = nil
     private(set) var spacesHaveSeparateSpaces: Bool? = nil
+
+    @ObservationIgnored var hasPendingDisplayChange: () -> Bool = { false }
 
     var mainDisplay: DisplayRect? {
         displays.first(where: \.isMain)
@@ -127,6 +132,8 @@ final class DisplayTopologyMonitor {
             let fallbackName = isVirtual ? "HyperDisplay" : (isMain ? "Mac 主屏" : "外接显示器")
             let name = screenNames[id] ?? fallbackName
             nextDisplays.append(DisplayRect(
+                kind: isVirtual ? .hyperDisplayIPad : CGDisplayIsBuiltin(id) != 0 ? .builtin : .external,
+                externalUUID: !isVirtual && CGDisplayIsBuiltin(id) == 0 ? ExternalDisplayInspector.uuid(id) : nil,
                 id: id,
                 name: name,
                 bounds: bounds,
@@ -160,7 +167,7 @@ final class DisplayTopologyMonitor {
     @discardableResult
     func placeVirtualDisplay(at edge: RelativeEdge) -> Bool {
         let virtID = virtualDisplayID
-        guard virtID != 0 else { return false }
+        guard !hasPendingDisplayChange(), virtID != 0 else { return false }
 
         let mainID = CGMainDisplayID()
         guard mainID != 0, mainID != virtID else { return false }

@@ -220,32 +220,13 @@ struct PhaseHeroView: View {
     }
 
     private var accessibilityHint: some View {
-        HStack(spacing: 8) {
-            Circle().fill(HDTheme.ledAttention).frame(width: 5, height: 5)
-            Text("触控回传需要“辅助功能”权限")
-                .font(.system(size: 12))
-                .foregroundStyle(HDTheme.textSecondary)
+        HDChip(text: "触控回传需要“辅助功能”权限", tone: .attention) {
             Button("授权") { controller.requestAccessibilityPermission() }
                 .buttonStyle(HDTextButtonStyle(tint: HDTheme.ledAttention))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(HDTheme.ledAttention.opacity(0.06), in: Capsule())
-        .overlay(Capsule().strokeBorder(HDTheme.ledAttention.opacity(0.18), lineWidth: 1))
     }
 
     private func noticeBar(_ text: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 10))
-                .foregroundStyle(HDTheme.ledAttention.opacity(0.9))
-            Text(text)
-                .font(.system(size: 12))
-                .foregroundStyle(HDTheme.textSecondary)
-                .lineLimit(2)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(HDTheme.surface2, in: Capsule())
+        HDChip(text: text, symbol: HDSymbol.warning, tone: .notice)
     }
 }

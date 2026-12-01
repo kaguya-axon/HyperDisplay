@@ -2,17 +2,30 @@ import SwiftUI
 import CoreGraphics
 
 /// Spatial stage: real CGDisplayBounds proportions of the Mac displays + the HyperDisplay iPad.
+/// With a physical external display connected it doubles as navigation: clicking a tile (or the
+/// header lane switcher) selects which display the console manages. Without one it renders exactly
+/// as before (no switcher, no hover / selection states).
 struct TopologyStageView: View {
     @ObservedObject var controller: DisplayController
+    let external: ExternalDisplayStore
+    var lane: DisplayLane = .iPad
+    var onSelectLane: (DisplayLane) -> Void = { _ in }
 
     var body: some View {
         let topology = controller.topology
         let phase = controller.phase
         let hasVirtual = topology.virtualDisplay != nil
+        let externals = external.displays
+        let hasExternal = !externals.isEmpty
 
         VStack(spacing: 10) {
-            HStack(alignment: .center) {
-                HDSectionLabel(text: "显示器排列")
+            HStack(alignment: .center, spacing: 8) {
+                HDSectionLabel(text: hasExternal ? "显示器" : "显示器排列")
+                if hasExternal {
+                    Spacer(minLength: 8)
+                    DisplayLaneSwitcher(displays: externals, selection: lane, onSelect: onSelectLane)
+                        .transition(.opacity)
+                }
                 Spacer()
                 Button {
                     controller.openDisplaySettings()
@@ -25,12 +38,22 @@ struct TopologyStageView: View {
             }
 
             Group {
-                if hasVirtual {
+                if hasVirtual || hasExternal {
                     TopologyCanvas(
                         topology: topology,
                         iPadName: controller.deviceProfile.marketingName,
                         isLive: phase == .streaming,
-                        compact: false
+                        compact: false,
+                        interaction: hasExternal ? StageInteraction(
+                            selected: lane,
+                            selectableUUIDs: Set(externals.map(\.id.uuid)),
+                            dots: Dictionary(
+                                externals.compactMap { d in d.laneDot.map { (d.id.uuid, $0) } },
+                                uniquingKeysWith: { a, _ in a }
+                            ),
+                            showsGhostIPad: !hasVirtual,
+                            onSelect: onSelectLane
+                        ) : nil
                     )
                     .frame(height: 150)
                     .transition(.opacity)
@@ -40,19 +63,39 @@ struct TopologyStageView: View {
                         .transition(.opacity)
                 }
             }
-            .opacity(phase == .needsPermission ? 0.45 : 1)
+            .opacity(phase == .needsPermission && lane == .iPad ? 0.45 : 1)
 
-            if hasVirtual {
-                HStack(spacing: 8) {
-                    Text(edgeSummary(topology.virtualEdge))
-                        .font(.system(size: 11))
-                        .foregroundStyle(HDTheme.textTertiary)
-                    Spacer()
-                    EdgePlacementControl(controller: controller, current: topology.virtualEdge)
-                }
-            }
+            footer(lane: lane, hasVirtual: hasVirtual, externals: externals, edge: topology.virtualEdge)
         }
         .hdCard()
+    }
+
+    @ViewBuilder
+    private func footer(
+        lane: DisplayLane,
+        hasVirtual: Bool,
+        externals: [ExternalDisplaySnapshot],
+        edge: DisplayTopologyMonitor.RelativeEdge?
+    ) -> some View {
+        if let uuid = lane.externalUUID, let display = externals.first(where: { $0.id.uuid == uuid }) {
+            HStack(spacing: 8) {
+                Text(display.stageSummary)
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(HDTheme.textTertiary)
+                    .lineLimit(1)
+                Spacer()
+            }
+            .frame(minHeight: 24)
+        } else if hasVirtual {
+            HStack(spacing: 8) {
+                Text(edgeSummary(edge))
+                    .font(.system(size: 11))
+                    .foregroundStyle(HDTheme.textTertiary)
+                Spacer()
+                EdgePlacementControl(controller: controller, current: edge)
+            }
+        }
     }
 
     private func edgeSummary(_ edge: DisplayTopologyMonitor.RelativeEdge?) -> String {
@@ -102,11 +145,23 @@ struct EdgePlacementControl: View {
 
 // MARK: - Proportional canvas
 
+/// Click-to-select behaviour for the main stage (only when a physical external display exists).
+struct StageInteraction {
+    var selected: DisplayLane
+    var selectableUUIDs: Set<String>
+    /// External display UUID → status dot colour (amber = can be improved).
+    var dots: [String: Color]
+    /// No iPad connected: draw a dashed ghost iPad tile that leads back to the iPad lane.
+    var showsGhostIPad: Bool
+    var onSelect: (DisplayLane) -> Void
+}
+
 struct TopologyCanvas: View {
     let topology: DisplayTopologyMonitor
     let iPadName: String
     let isLive: Bool
     let compact: Bool
+    var interaction: StageInteraction? = nil
 
     private var gap: CGFloat { compact ? 3 : 6 }
 
@@ -115,9 +170,14 @@ struct TopologyCanvas: View {
             let layout = makeLayout(in: geo.size)
             ZStack(alignment: .topLeading) {
                 ForEach(layout.items) { item in
-                    displayTile(item)
+                    interactiveTile(item)
                         .frame(width: item.rect.width, height: item.rect.height)
                         .position(x: item.rect.midX, y: item.rect.midY)
+                }
+                if let ghost = layout.ghost, let interaction {
+                    ghostTile(rect: ghost, interaction: interaction)
+                        .frame(width: ghost.width, height: ghost.height)
+                        .position(x: ghost.midX, y: ghost.midY)
                 }
                 if let link = layout.link {
                     UsbLink(from: link.0, to: link.1)
@@ -148,11 +208,27 @@ struct TopologyCanvas: View {
     private struct Layout {
         var items: [Item] = []
         var link: (CGPoint, CGPoint)? = nil
+        var ghost: CGRect? = nil
+    }
+
+    /// Ghost iPad bounds in global display space: on the far side from the external display(s),
+    /// otherwise to the right, vertically centred on the main display.
+    private func ghostBounds(_ displays: [DisplayTopologyMonitor.DisplayRect], box: CGRect) -> CGRect? {
+        guard interaction?.showsGhostIPad == true,
+              !displays.contains(where: \.isVirtual),
+              let main = displays.first(where: \.isMain) ?? displays.first else { return nil }
+        let height = main.bounds.height * 0.62
+        let width = height * 1.43
+        let spacing = main.bounds.width * 0.03
+        let externalOnRight = displays.contains { $0.kind == .external && $0.bounds.midX > main.bounds.midX }
+        let x = externalOnRight ? box.minX - spacing - width : box.maxX + spacing
+        return CGRect(x: x, y: main.bounds.midY - height / 2, width: width, height: height)
     }
 
     private func makeLayout(in size: CGSize) -> Layout {
         let displays = topology.displays
-        let box = topology.boundingBox
+        let ghostCG = ghostBounds(displays, box: topology.boundingBox)
+        let box = ghostCG.map { topology.boundingBox.union($0) } ?? topology.boundingBox
         guard !displays.isEmpty, box.width > 0, box.height > 0 else { return Layout() }
 
         let pad: CGFloat = compact ? 4 : 10
@@ -172,6 +248,7 @@ struct TopologyCanvas: View {
         }
 
         var layout = Layout()
+        if let ghostCG { layout.ghost = map(ghostCG) }
         var mainRect: CGRect?
         var virtualRect: CGRect?
         for display in displays {
@@ -205,6 +282,70 @@ struct TopologyCanvas: View {
         let lo = max(a0, b0)
         let hi = min(a1, b1)
         return lo <= hi ? (lo + hi) / 2 : (b0 + b1) / 2
+    }
+
+    @ViewBuilder
+    private func interactiveTile(_ item: Item) -> some View {
+        if let interaction, !compact {
+            let lane: DisplayLane? = {
+                if item.display.isVirtual { return .iPad }
+                if let uuid = item.display.externalUUID, interaction.selectableUUIDs.contains(uuid) {
+                    return .external(uuid)
+                }
+                return nil
+            }()
+            if let lane {
+                Button {
+                    interaction.onSelect(lane)
+                } label: {
+                    displayTile(item)
+                        .overlay(alignment: .topTrailing) {
+                            if let uuid = lane.externalUUID, let dot = interaction.dots[uuid], dot != HDTheme.ledLive {
+                                Circle().fill(dot).frame(width: 5, height: 5).padding(6)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(StageTileButtonStyle())
+                .hdSelectionHalo(interaction.selected == lane)
+                .help(item.display.isVirtual ? "管理 iPad 投屏" : "管理 \(item.display.name) 的清晰度与色彩")
+            } else {
+                displayTile(item)
+                    .help(item.display.kind == .builtin ? "参考屏 · 校色基准" : item.display.name)
+            }
+        } else {
+            displayTile(item)
+        }
+    }
+
+    private func ghostTile(rect: CGRect, interaction: StageInteraction) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        return Button {
+            interaction.onSelect(.iPad)
+        } label: {
+            shape
+                .fill(HDTheme.bgBase.opacity(0.4))
+                .overlay(shape.strokeBorder(HDTheme.textTertiary, style: StrokeStyle(lineWidth: 1, dash: [3, 3])))
+                .overlay {
+                    if rect.width > 56 && rect.height > 34 {
+                        VStack(spacing: 3) {
+                            Image(systemName: HDSymbol.iPad)
+                                .font(.system(size: 12, weight: .light))
+                                .foregroundStyle(HDTheme.textTertiary)
+                            Text("iPad · 插线即用")
+                                .font(.system(size: 10))
+                                .foregroundStyle(HDTheme.textTertiary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .padding(.horizontal, 4)
+                        }
+                    }
+                }
+                .contentShape(shape)
+        }
+        .buttonStyle(StageTileButtonStyle())
+        .hdSelectionHalo(interaction.selected == .iPad)
+        .help("用 USB-C 数据线连接 iPad Pro 即可投屏")
     }
 
     @ViewBuilder
@@ -258,6 +399,24 @@ struct TopologyCanvas: View {
                     .minimumScaleFactor(0.8)
                     .padding(.horizontal, 4)
             }
+        }
+    }
+}
+
+/// Subtle hover / press feedback for selectable stage tiles.
+private struct StageTileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        StageTileBody(configuration: configuration)
+    }
+
+    private struct StageTileBody: View {
+        let configuration: ButtonStyleConfiguration
+        @State private var isHovering = false
+
+        var body: some View {
+            configuration.label
+                .brightness(configuration.isPressed ? -0.04 : (isHovering ? 0.04 : 0))
+                .onHover { isHovering = $0 }
         }
     }
 }

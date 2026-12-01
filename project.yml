@@ -42,6 +42,8 @@ targets:
       - sdk: CoreVideo.framework
       - sdk: CoreGraphics.framework
       - sdk: AppKit.framework
+      - sdk: ColorSync.framework
+      - sdk: IOKit.framework
 
   HyperDisplayiPad:
     type: application

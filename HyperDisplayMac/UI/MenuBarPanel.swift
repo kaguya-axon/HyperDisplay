@@ -4,6 +4,7 @@ import AppKit
 /// `.menuBarExtraStyle(.window)` panel (~300pt): status, mini topology, scenes, one primary action.
 struct MenuBarPanel: View {
     @ObservedObject var controller: DisplayController
+    let external: ExternalDisplayStore
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -26,6 +27,8 @@ struct MenuBarPanel: View {
                 }
                 .buttonStyle(HDSecondaryButtonStyle())
             }
+
+            externalRows
 
             Rectangle().fill(HDTheme.hairline).frame(height: 1)
 
@@ -50,6 +53,43 @@ struct MenuBarPanel: View {
         .frame(width: 300)
         .background(HDTheme.bgBase.opacity(0.55))
         .preferredColorScheme(.dark)
+    }
+
+    /// Only when a physical external display is connected: one row each (max 2), then "另有 N 台 ›".
+    @ViewBuilder
+    private var externalRows: some View {
+        let displays = external.displays
+        if !displays.isEmpty {
+            Rectangle().fill(HDTheme.hairline).frame(height: 1)
+            VStack(spacing: 2) {
+                ForEach(displays.prefix(2)) { display in
+                    ExternalMenuRow(store: external, display: display) {
+                        openConsole(on: display.id)
+                    }
+                }
+                if displays.count > 2, let next = displays.dropFirst(2).first {
+                    Button {
+                        openConsole(on: next.id)
+                    } label: {
+                        HStack {
+                            Text("另有 \(displays.count - 2) 台")
+                            Image(systemName: HDSymbol.chevronRight)
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                    }
+                    .buttonStyle(HDTextButtonStyle())
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 8)
+                }
+            }
+            .padding(.horizontal, -8)
+        }
+    }
+
+    private func openConsole(on id: ExternalDisplayID) {
+        external.requestedLane = id
+        NSApp.activate()
+        openWindow(id: "main")
     }
 
     private func statusRow(_ phase: ConnectionPhase) -> some View {

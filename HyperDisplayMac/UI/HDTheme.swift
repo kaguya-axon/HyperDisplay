@@ -363,3 +363,223 @@ struct HostWindowScreenReader: NSViewRepresentable {
         }
     }
 }
+
+// MARK: - SF Symbols (all SF Symbols ≤ 4, valid on macOS 15+)
+
+enum HDSymbol {
+    static let externalDisplay = "display"
+    static let displaySettings = "display.2"
+    static let mac = "macbook"
+    static let iPad = "ipad.landscape"
+    static let clarity = "a.magnify"
+    static let optimize = "sparkles"
+    static let info = "info.circle"
+    static let refreshRate = "speedometer"
+    static let fontSmoothing = "textformat.size"
+    static let color = "paintpalette"
+    static let compare = "circle.lefthalf.filled"
+    static let studio = "rectangle.split.2x1"
+    static let reset = "arrow.counterclockwise"
+    static let warmer = "thermometer.sun"
+    static let cooler = "thermometer.snowflake"
+    static let muted = "drop"
+    static let vivid = "drop.fill"
+    static let blackLevel = "circle.righthalf.filled"
+    static let hdr = "sun.max.trianglebadge.exclamationmark"
+    static let warning = "exclamationmark.triangle.fill"
+    static let saved = "checkmark.circle.fill"
+    static let optimal = "checkmark.seal"
+    static let timer = "timer"
+    static let openSettings = "arrow.up.forward.app"
+    static let chevronLeft = "chevron.left"
+    static let chevronRight = "chevron.right"
+}
+
+// MARK: - Chip (status capsule shared by phase hero + external display hero)
+
+enum HDChipTone: Equatable {
+    case attention
+    case info
+    case good
+    case fault
+    /// Quiet notice bar: surface2 fill, no hairline, attention-colored glyph.
+    case notice
+
+    var accent: Color {
+        switch self {
+        case .attention, .notice: return HDTheme.ledAttention
+        case .info: return HDTheme.silverLo
+        case .good: return HDTheme.ledLive
+        case .fault: return HDTheme.ledFault
+        }
+    }
+
+    var fill: Color {
+        switch self {
+        case .attention: return HDTheme.ledAttention.opacity(0.06)
+        case .good: return HDTheme.ledLive.opacity(0.06)
+        case .fault: return HDTheme.ledFault.opacity(0.06)
+        case .info, .notice: return HDTheme.surface2
+        }
+    }
+
+    var stroke: Color {
+        switch self {
+        case .attention: return HDTheme.ledAttention.opacity(0.18)
+        case .good: return HDTheme.ledLive.opacity(0.18)
+        case .fault: return HDTheme.ledFault.opacity(0.18)
+        case .info: return HDTheme.hairline
+        case .notice: return .clear
+        }
+    }
+}
+
+/// Capsule label: optional glyph (falls back to a 5pt tone dot), 12pt text, optional trailing accessory.
+struct HDChip<Accessory: View>: View {
+    let text: String
+    var symbol: String?
+    var tone: HDChipTone
+    var showsDot: Bool
+    @ViewBuilder var accessory: () -> Accessory
+
+    init(
+        text: String,
+        symbol: String? = nil,
+        tone: HDChipTone,
+        showsDot: Bool = true,
+        @ViewBuilder accessory: @escaping () -> Accessory
+    ) {
+        self.text = text
+        self.symbol = symbol
+        self.tone = tone
+        self.showsDot = showsDot
+        self.accessory = accessory
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 10))
+                    .foregroundStyle(tone.accent.opacity(0.9))
+            } else if showsDot {
+                Circle().fill(tone.accent).frame(width: 5, height: 5)
+            }
+            Text(text)
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .foregroundStyle(HDTheme.textSecondary)
+                .lineLimit(2)
+            accessory()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(tone.fill, in: Capsule())
+        .overlay(Capsule().strokeBorder(tone.stroke, lineWidth: 1))
+    }
+}
+
+extension HDChip where Accessory == EmptyView {
+    init(text: String, symbol: String? = nil, tone: HDChipTone, showsDot: Bool = true) {
+        self.init(text: text, symbol: symbol, tone: tone, showsDot: showsDot) { EmptyView() }
+    }
+}
+
+// MARK: - Selection halo (outer ring 3pt outside a selected stage tile)
+
+struct HDSelectionHalo: ViewModifier {
+    let isSelected: Bool
+    var cornerRadius: CGFloat = 5
+    var inset: CGFloat = 3
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if isSelected {
+                RoundedRectangle(cornerRadius: cornerRadius + inset, style: .continuous)
+                    .strokeBorder(HDTheme.silverHi.opacity(0.55), lineWidth: 1)
+                    .padding(-inset)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+    }
+}
+
+extension View {
+    func hdSelectionHalo(_ isSelected: Bool, cornerRadius: CGFloat = 5, inset: CGFloat = 3) -> some View {
+        modifier(HDSelectionHalo(isSelected: isSelected, cornerRadius: cornerRadius, inset: inset))
+    }
+}
+
+// MARK: - Segmented track (scene selector, display lane switcher, color presets, font smoothing)
+
+/// Graphite track with a sliding `surface2` selection. A `nil` selection highlights nothing
+/// (custom state), matching the scene selector's existing rule.
+struct HDSegmentedTrack<Item: Hashable, Label: View>: View {
+    let items: [Item]
+    let selection: Item?
+    var compact: Bool = false
+    var fillsWidth: Bool = true
+    var help: (Item) -> String? = { _ in nil }
+    let onSelect: (Item) -> Void
+    @ViewBuilder let label: (Item, Bool) -> Label
+
+    @Namespace private var selectionNamespace
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(items, id: \.self) { item in
+                segment(item, isSelected: selection == item)
+            }
+        }
+        .padding(2)
+        .background(
+            RoundedRectangle(cornerRadius: HDTheme.controlRadius, style: .continuous)
+                .fill(HDTheme.bgBase)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: HDTheme.controlRadius, style: .continuous)
+                .strokeBorder(HDTheme.hairline, lineWidth: 1)
+        )
+    }
+
+    private func segment(_ item: Item, isSelected: Bool) -> some View {
+        Button {
+            onSelect(item)
+        } label: {
+            label(item, isSelected)
+                .frame(maxWidth: fillsWidth ? .infinity : nil)
+                .padding(.horizontal, fillsWidth ? 0 : 10)
+                .frame(height: compact ? 24 : 26)
+                .background {
+                    if isSelected {
+                        RoundedRectangle(cornerRadius: HDTheme.controlRadius - 2, style: .continuous)
+                            .fill(HDTheme.surface2)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: HDTheme.controlRadius - 2, style: .continuous)
+                                    .strokeBorder(HDTheme.hairlineStrong, lineWidth: 1)
+                            )
+                            .matchedGeometryEffect(id: "segmentSelection", in: selectionNamespace)
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help(item) ?? "")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// Standard text label for `HDSegmentedTrack` segments.
+struct HDSegmentText: View {
+    let text: String
+    let isSelected: Bool
+    var compact: Bool = false
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: compact ? 12 : 12.5, weight: isSelected ? .semibold : .regular))
+            .foregroundStyle(isSelected ? HDTheme.textPrimary : HDTheme.textSecondary)
+            .lineLimit(1)
+    }
+}
