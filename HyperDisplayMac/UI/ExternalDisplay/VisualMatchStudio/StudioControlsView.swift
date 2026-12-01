@@ -6,6 +6,8 @@ import SwiftUI
 struct StudioControlsView: View {
     let store: ExternalDisplayStore
     let target: ExternalDisplayID
+    /// No built-in reference display: the card itself (Display P3, D65) is the reference.
+    var singleScreen: Bool = false
     let onDone: () -> Void
 
     @State private var draft = ColorAdjustment.neutral
@@ -120,9 +122,12 @@ struct StudioControlsView: View {
                     .help("关闭校色板（esc）· 修改已在松手时保存")
             }
 
-            Text("Mac 开启「原彩显示」时白色偏暖，以眼前看到的为准")
+            Text(singleScreen
+                ? "未检测到内建参考屏，当前以标准 Display P3 为基准，可根据观感微调"
+                : "内建屏开启「原彩显示」时白色会偏暖，以眼前看到的为准")
                 .font(.system(size: 10))
                 .foregroundStyle(HDTheme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { syncDraft(from: snapshot) }
         .onChange(of: snapshot?.color.adjustment) { _, _ in

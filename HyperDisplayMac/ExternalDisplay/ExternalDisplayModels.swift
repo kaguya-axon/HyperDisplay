@@ -1,7 +1,7 @@
 import CoreGraphics
 import Foundation
 
-enum HiDPIPath: Equatable, Sendable { case native, skyLightNative, standard }
+enum HiDPIPath: Equatable, Sendable { case native, skyLightNative, virtualMirror, standard }
 
 struct ExternalDisplayID: Hashable, Sendable, Codable {
     let uuid: String
@@ -68,6 +68,8 @@ struct ColorAdjustment: Equatable, Sendable, Codable {
 
 struct SignalInfo: Equatable, Sendable {
     enum Encoding: Sendable { case rgb, ycbcr444, ycbcr422, ycbcr420, unknown }
+    enum Transport: Sendable { case displayPort, hdmi, unknown }
+    var transport: Transport = .unknown
     enum Range: Sendable { case full, limited, unknown }
     var encoding: Encoding
     var range: Range
@@ -104,7 +106,7 @@ struct PendingDisplayChange: Equatable, Sendable {
 }
 struct StudioSession: Equatable, Sendable {
     var target: ExternalDisplayID
-    var reference: CGDirectDisplayID
+    var reference: CGDirectDisplayID?
 }
 enum FontSmoothingLevel: Int, CaseIterable, Sendable {
     case off = 0

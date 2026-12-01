@@ -210,7 +210,7 @@ final class ExternalDisplayColorEngine {
     private func write(_ data: Data, _ id: ExternalDisplayID) throws -> URL {
         try fm.createDirectory(at: profiles, withIntermediateDirectories: true)
         let prefix =
-            "HyperDisplay-\(CGDisplayVendorNumber(id.cgID))-\(CGDisplayModelNumber(id.cgID))-\(CGDisplaySerialNumber(id.cgID))-v"
+            "HyperDisplay-\(id.uuid)-v"
         let existing = try fm.contentsOfDirectory(atPath: profiles.path)
         var n =
             existing.filter { $0.hasPrefix(prefix) && $0.hasSuffix(".icc") }
@@ -268,24 +268,28 @@ final class ExternalDisplayColorEngine {
             profileName: p.flatMap { ColorSyncProfileCopyDescriptionString($0)?.takeRetainedValue() as String? }
                 ?? "未知",
             hdrLocksColor: hdr != false, isComparingOriginal: compares[id] != nil)
-        guard let p, let panel, let r = Self.xyz(p, "rXYZ"), let g = Self.xyz(p, "gXYZ"), let b = Self.xyz(p, "bXYZ")
-        else { return (state, false) }
+        return (state, Self.overWide(profile: p, panel: panel))
+    }
+
+    static func overWide(profile: ColorSyncProfile?, panel: PanelGamut?) -> Bool {
+        guard let p = profile, let panel = panel?.validated, let r = xyz(p, "rXYZ"), let g = xyz(p, "gXYZ"),
+            let b = xyz(p, "bXYZ")
+        else { return false }
         // Compare D50 PCS colorants against the D50-adapted ITU-2020 matrix.
         let rec = PanelGamut(red: XY(0.708, 0.292), green: XY(0.170, 0.797), blue: XY(0.131, 0.046), white: .zero)
-        return (
-            state,
-            simd_distance(r, XY(0.7085, 0.2936)) < 0.008 && simd_distance(g, XY(0.1902, 0.7754)) < 0.008
-                && simd_distance(b, XY(0.1293, 0.0471)) < 0.008 && rec.area > panel.area * 1.12
-        )
+        return simd_distance(r, XY(0.7085, 0.2936)) < 0.008 && simd_distance(g, XY(0.1902, 0.7754)) < 0.008
+            && simd_distance(b, XY(0.1293, 0.0471)) < 0.008 && rec.area > panel.area * 1.12
     }
 
     private func builder(_ id: ExternalDisplayID, _ preset: ColorPreset, _ a: ColorAdjustment) throws
         -> ICCProfileBuilder
     {
         try validate(id)
-        guard PrivateDisplayBridge.hdr(id.cgID).enabled == false else { throw DisplayFailure("请先关闭 HDR 再应用 SDR 校色") }
-        let reference = ExternalDisplayInspector.screens().first { CGDisplayIsBuiltin($0.0) != 0 }
-            .flatMap { ColorSyncProfileCreateWithDisplayID($0.0)?.takeRetainedValue() }
+        guard ExternalDisplayInspector.effectiveHDR(id) == false else { throw DisplayFailure("请先关闭 HDR 再应用 SDR 校色") }
+        let reference = ExternalDisplayInspector.screens().first {
+            CGDisplayIsBuiltin($0.0) != 0 && CGDisplayIsAsleep($0.0) == 0
+        }
+        .flatMap { ColorSyncProfileCreateWithDisplayID($0.0)?.takeRetainedValue() }
         // Apple v2 display profiles expose native white in wtpt. D50 PCS
         // white alone does not identify the device white.
         let refWhite = reference.flatMap { Self.xyz($0, "wtpt") }.flatMap {
@@ -399,7 +403,7 @@ final class ExternalDisplayColorEngine {
     }
     func beginCompare(_ id: ExternalDisplayID) throws {
         guard compares[id] == nil else { return }
-        guard PrivateDisplayBridge.hdr(id.cgID).enabled == false else { throw DisplayFailure("请先关闭 HDR 再对比 SDR 校色") }
+        guard ExternalDisplayInspector.effectiveHDR(id) == false else { throw DisplayFailure("请先关闭 HDR 再对比 SDR 校色") }
         try cancelPreview(id)
         let current = try capture(id)
         let original = try PropertyListDecoder().decode(Binding.self, from: Data(contentsOf: backupURL(id)))

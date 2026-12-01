@@ -102,13 +102,13 @@ final class ModeConfirmPanelController {
     private func finish(_ previous: PendingDisplayChange) {
         model.pending = nil
         let current = store.displays.first { $0.id.uuid == previous.displayID.uuid }?.current
-        let kept = current.map { $0.logicalSize == previous.to.logicalSize && $0.refreshHz == previous.to.refreshHz } ?? false
+        let kept = current.map { $0.matchesTrial(previous.to) } ?? false
         guard !kept, panel?.isVisible == true else {
             hide()
             return
         }
         activeDisplayID = previous.displayID
-        model.result = "已恢复为 \(HDSize.text(previous.from.logicalSize)) · \(previous.from.refreshHz) Hz"
+        model.result = "已恢复为 \(HDSize.text(previous.from.logicalSize)) · \(previous.from.refreshReadout)"
         reposition()
         DispatchQueue.main.async { [weak self] in self?.reposition() }
         dismissTask?.cancel()
@@ -124,12 +124,14 @@ final class ModeConfirmPanelController {
         guard id.cgID != excluded,
               !(CGDisplayVendorNumber(id.cgID) == 0x1337 && CGDisplayModelNumber(id.cgID) == 0x1200)
         else { return nil }
-        return ExternalDisplayInspector.screens().first { $0.0 == id.cgID && $0.0 != excluded }?.1
+        return ExternalDisplayInspector.screens().first { $0.0 == store.presentationDisplayID(for: id) && $0.0 != excluded }?.1
     }
 
     private func show(on id: ExternalDisplayID) {
         guard let screen = targetScreen(for: id) else {
-            hide()
+            // A newly activated virtual-mirror canvas may register in NSScreen.screens one tick
+            // later; keep pending state & keyMonitor intact so didChangeScreenParameters shows it.
+            panel?.orderOut(nil)
             return
         }
         let panel = panel ?? makePanel()
@@ -150,6 +152,10 @@ final class ModeConfirmPanelController {
     }
 
     private func reposition() {
+        if let pending = model.pending, panel?.isVisible != true {
+            show(on: pending.displayID)
+            return
+        }
         guard let panel, panel.isVisible else { return }
         let id = model.pending?.displayID ?? lastPending?.displayID ?? activeDisplayID
         guard let id, let screen = targetScreen(for: id) else { return }

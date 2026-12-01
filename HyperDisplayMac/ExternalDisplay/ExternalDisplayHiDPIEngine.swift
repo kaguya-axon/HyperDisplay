@@ -42,8 +42,9 @@ final class ExternalDisplayHiDPIEngine {
         try validate(id)
         guard let active = CGDisplayCopyDisplayMode(id.cgID),
             active.ioDisplayModeID == target.number,
-            DisplayModeChoice(active).summary.logicalSize == target.summary.logicalSize,
-            DisplayModeChoice(active).summary.pixelSize == target.summary.pixelSize,
+            ExternalDisplayInspector.catalog(id.cgID)?.current.summary.logicalSize == target.summary.logicalSize,
+            active.pixelWidth * active.pixelHeight
+                == Int(target.summary.pixelSize.width * target.summary.pixelSize.height),
             abs(active.refreshRate - Double(target.summary.refreshHz)) <= 0.51
         else {
             throw DisplayFailure("读回的分辨率或刷新率与请求不同")

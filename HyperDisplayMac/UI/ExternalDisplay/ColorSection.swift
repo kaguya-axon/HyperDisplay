@@ -69,8 +69,8 @@ struct ColorSection: View {
                     Label(studioOpen ? "关闭校色板" : "校色板…", systemImage: HDSymbol.studio)
                 }
                 .buttonStyle(HDSecondaryButtonStyle(isSelected: studioOpen))
-                .disabled((colorLocked && !studioOpen) || store.referenceDisplayID == nil)
-                .help(store.referenceDisplayID == nil ? "没有可作为参照的另一块屏幕" : "在 Mac 屏与此屏相邻边各显示一张参考卡，拖动滑杆实时对齐")
+                .disabled(colorLocked && !studioOpen)
+                .help(store.referenceDisplayID == nil ? "未检测到内建参考屏：在此屏上打开带滑杆的标准参考卡" : "在内建参考屏与此屏相邻边各显示一张参考卡，拖动滑杆实时对齐")
 
                 Spacer()
 
@@ -134,11 +134,11 @@ struct ColorSection: View {
                 ? "无法确认 HDR 状态，暂不改写色彩配置"
                 : "关闭 HDR 后可启用 Mac 同色与校色板"
         }
-        if let preset = display.highlightedPreset { return preset.caption }
+        if let preset = display.highlightedPreset { return preset.caption(wideGamut: display.isWideGamut) }
         if display.color.adjustment != .neutral {
             return "已在校色板中自定义；选择任一预设会重置四个滑杆"
         }
-        return ColorPreset.macMatch.caption
+        return ColorPreset.macMatch.caption(wideGamut: display.isWideGamut)
     }
 
     // MARK: Guide bars
@@ -162,26 +162,14 @@ struct ColorSection: View {
                 EmptyView()
             }
         }
-        if let limited = limitedSignal {
+        if let limited = display.limitedSignalAdvice {
             guideBar(symbol: HDSymbol.warning, text: limited) {
                 Image(systemName: HDSymbol.info)
                     .font(.system(size: 11))
                     .foregroundStyle(HDTheme.textTertiary)
-                    .help("显示器菜单无法由软件远程控制；DP Alt Mode 线缆通常直接输出全范围 RGB。")
+                    .help("显示器菜单无法由软件远程控制；不同品牌的选项名称可能是「HDMI 黑电平」「RGB 范围」「输入色彩格式」等。")
             }
         }
-    }
-
-    private var limitedSignal: String? {
-        for diagnosis in display.diagnoses {
-            if case .limitedSignal(let encoding, let range) = diagnosis {
-                if range == .limited {
-                    return "信号为有限范围：纯黑会发灰。在显示器菜单把「黑电平」设为「高」，或换用支持 DP 的 USB-C 线。"
-                }
-                return "信号为 \(encoding.title)：细小彩色文字会偏软。换用支持 DP 的 USB-C 线通常可恢复 RGB。"
-            }
-        }
-        return nil
     }
 
     private var settingsButton: some View {

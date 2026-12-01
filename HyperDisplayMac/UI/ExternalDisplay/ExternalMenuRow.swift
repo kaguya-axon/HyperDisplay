@@ -34,7 +34,7 @@ struct ExternalMenuRow: View {
                                 .foregroundStyle(HDTheme.ledAttention)
                         }
                     } else {
-                        Text("\(display.current.compactTitle.replacingOccurrences(of: " ", with: "")) · \(display.current.refreshHz)Hz")
+                        Text("\(display.current.compactTitle.replacingOccurrences(of: " ", with: "")) · \(display.current.refreshReadout)")
                             .font(.system(size: 11))
                             .monospacedDigit()
                             .foregroundStyle(HDTheme.textTertiary)

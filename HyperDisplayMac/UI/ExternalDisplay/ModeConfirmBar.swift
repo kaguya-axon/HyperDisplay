@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Shared 15 s "keep this mode?" bar, used both embedded in the console hero and inside the
 /// floating panel on the changed display. The countdown is derived from the engine-owned
-/// `deadline`; the view only steps once per second (no per-frame animation on a 540 Hz panel).
+/// `deadline`; the view only steps once per second (no per-frame animation on a high-refresh panel).
 struct ModeConfirmBar: View {
     enum Style { case embedded, floating }
 

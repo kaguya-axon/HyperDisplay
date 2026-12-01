@@ -2,9 +2,12 @@ import SwiftUI
 import AppKit
 import Observation
 
-/// Visual Match Studio: while `store.studio` is set, floats one reference card on the reference
-/// (Mac) display and an identical one on the target display, each hugging the pair's adjacent
+/// Visual Match Studio: while `store.studio` is set, floats one reference card on the built-in
+/// reference display and an identical one on the target display, each hugging the pair's adjacent
 /// edges so the eye can compare them side by side. Controls live only on the reference side.
+/// Without a built-in reference (lid closed, Mac mini / Studio / Pro: `reference == nil`) a single
+/// all-in-one panel (card + sliders) opens on the target's presentation screen, which is the
+/// app's 2× canvas while a virtual-mirror HiDPI mode is active.
 /// Closing never undoes: every slider release has already been committed.
 @MainActor
 final class StudioPanelController {
@@ -61,10 +64,10 @@ final class StudioPanelController {
         let name = store.snapshot(studio.target)?.name ?? "外接显示器"
         let target = studio.target
         referencePanel = makePanel(
-            root: StudioReferenceSide(store: store, target: target, onDone: { [weak self] in self?.done() }),
+            root: StudioReferenceSide(store: store, target: target, singleScreen: studio.reference == nil, onDone: { [weak self] in self?.done() }),
             acceptsKey: true
         )
-        targetPanel = makePanel(root: StudioTargetSide(store: store, target: target, name: name), acceptsKey: false)
+        if studio.reference != nil { targetPanel = makePanel(root: StudioTargetSide(store: store, target: target, name: name), acceptsKey: false) }
         layout()
         referencePanel?.orderFrontRegardless()
         targetPanel?.orderFrontRegardless()
@@ -92,12 +95,23 @@ final class StudioPanelController {
     }
 
     private func layout() {
-        guard let session, let referencePanel, let targetPanel,
-              let refScreen = screen(session.reference),
-              let targetScreen = screen(session.target.cgID) else {
-            if session != nil, referencePanel != nil { store.closeStudio() }
+        guard let session, let referencePanel else { return }
+        guard let targetScreen = screen(store.presentationDisplayID(for: session.target)) else { store.closeStudio(); return }
+        guard let referenceID = session.reference else {
+            // Single-screen mode: right side of the target, vertically centred, so the panel sits
+            // beside (not on top of) whatever the user is matching against.
+            referencePanel.contentView?.layoutSubtreeIfNeeded()
+            let size = referencePanel.contentView?.fittingSize ?? .zero
+            let frame = targetScreen.visibleFrame
+            let roomy = frame.width >= size.width * 3
+            let origin = CGPoint(
+                x: roomy ? frame.maxX - Self.edgeInset * 2 - size.width : frame.midX - size.width / 2,
+                y: frame.midY - size.height / 2
+            )
+            referencePanel.setFrame(CGRect(origin: clamp(origin, size, in: frame), size: size), display: true)
             return
         }
+        guard let targetPanel, let refScreen = screen(referenceID) else { return }
         referencePanel.contentView?.layoutSubtreeIfNeeded()
         targetPanel.contentView?.layoutSubtreeIfNeeded()
         let refSize = referencePanel.contentView?.fittingSize ?? .zero
@@ -195,14 +209,18 @@ private struct StudioChrome<Content: View>: View {
 private struct StudioReferenceSide: View {
     let store: ExternalDisplayStore
     let target: ExternalDisplayID
+    let singleScreen: Bool
     let onDone: () -> Void
 
     var body: some View {
         StudioChrome {
             VStack(spacing: 0) {
-                ReferenceCardView(title: "Mac 参考", subtitle: "校色基准")
+                ReferenceCardView(
+                    title: singleScreen ? "标准参考" : "内建参考屏",
+                    subtitle: singleScreen ? "Display P3 · D65" : "校色基准"
+                )
                 Rectangle().fill(HDTheme.hairline).frame(height: 1)
-                StudioControlsView(store: store, target: target, onDone: onDone)
+                StudioControlsView(store: store, target: target, singleScreen: singleScreen, onDone: onDone)
                     .padding(12)
                     .frame(width: ReferenceCardView.size.width)
             }

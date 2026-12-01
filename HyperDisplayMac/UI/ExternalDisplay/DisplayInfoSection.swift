@@ -21,6 +21,9 @@ struct DisplayInfoSection: View {
                 row("当前模式", modeText)
                 row("色域覆盖", gamutText)
                 row("峰值亮度", display.panel.peakNits.map { String(format: "%.0f nits（设备声明）", $0) } ?? "未知")
+                if let link = display.signal.transport.title {
+                    row("连接", link)
+                }
                 row("信号", signalText)
                 GridRow {
                     label("HDR")
@@ -43,6 +46,7 @@ struct DisplayInfoSection: View {
 
     private var summary: String {
         var parts: [String] = []
+        if let link = display.signal.transport.title { parts.append(link) }
         if display.panel.ppi > 0 { parts.append(String(format: "%.0f PPI", display.panel.ppi)) }
         var signal = display.signal.encoding == .unknown ? "" : display.signal.encoding.title
         if let depth = display.signal.bitDepth { signal += signal.isEmpty ? "\(depth)-bit" : " \(depth)-bit" }
@@ -64,9 +68,9 @@ struct DisplayInfoSection: View {
 
     private var modeText: String {
         let c = display.current
-        var text = "\(HDSize.text(c.logicalSize)) · 像素 \(HDSize.text(c.pixelSize)) · \(c.refreshHz) Hz"
+        var text = "\(HDSize.text(c.logicalSize)) · 像素 \(HDSize.text(c.pixelSize)) · \(c.refreshReadout)"
         if c.isHiDPI {
-            text += c.path == .skyLightNative ? " · HiDPI（原生高刷）" : " · HiDPI"
+            text += c.path.badgeNote.map { " · HiDPI（\($0)）" } ?? " · HiDPI"
         } else {
             text += " · 标准"
         }

@@ -301,7 +301,9 @@ struct TopologyCanvas: View {
                     displayTile(item)
                         .overlay(alignment: .topTrailing) {
                             if let uuid = lane.externalUUID, let dot = interaction.dots[uuid], dot != HDTheme.ledLive {
-                                Circle().fill(dot).frame(width: 5, height: 5).padding(6)
+                                // Inset scales down on very small tiles (portrait / far-zoomed ultrawide).
+                                Circle().fill(dot).frame(width: 5, height: 5)
+                                    .padding(min(6, max(3, min(item.rect.width, item.rect.height) * 0.12)))
                             }
                         }
                         .contentShape(Rectangle())
@@ -387,6 +389,9 @@ struct TopologyCanvas: View {
 
     @ViewBuilder
     private func tileLabel(symbol: String, title: String, emphasized: Bool, rect: CGRect) -> some View {
+        // Side padding keeps the name clear of the 5 pt status dot / halo on narrow tiles
+        // (portrait panels, 21:9 / 32:9 ultrawides drawn at small scale).
+        let sidePadding: CGFloat = rect.width < 96 ? 9 : 5
         if rect.width > 56 && rect.height > 34 {
             VStack(spacing: 3) {
                 Image(systemName: symbol)
@@ -396,9 +401,22 @@ struct TopologyCanvas: View {
                     .font(.system(size: 10.5, weight: emphasized ? .medium : .regular))
                     .foregroundStyle(emphasized ? HDTheme.textPrimary : HDTheme.textSecondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                     .minimumScaleFactor(0.8)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, sidePadding)
             }
+        } else if rect.width > 44 && rect.height > 14 {
+            Text(title)
+                .font(.system(size: 9.5, weight: emphasized ? .medium : .regular))
+                .foregroundStyle(emphasized ? HDTheme.textPrimary : HDTheme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .minimumScaleFactor(0.75)
+                .padding(.horizontal, sidePadding)
+        } else if rect.width > 18 && rect.height > 18 {
+            Image(systemName: symbol)
+                .font(.system(size: 10, weight: .light))
+                .foregroundStyle(emphasized ? AnyShapeStyle(HDTheme.silverGradient) : AnyShapeStyle(HDTheme.textTertiary))
         }
     }
 }

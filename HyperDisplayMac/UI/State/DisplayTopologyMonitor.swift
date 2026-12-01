@@ -43,7 +43,7 @@ final class DisplayTopologyMonitor {
     }
 
     struct DisplayRect: Identifiable, Equatable, Sendable {
-        enum Kind: Sendable, Equatable { case builtin, external, hyperDisplayIPad }
+        enum Kind: Sendable, Equatable { case builtin, external, hyperDisplayIPad, hiDPICanvas }
         var kind: Kind = .external
         var externalUUID: String?
         let id: CGDirectDisplayID
@@ -107,39 +107,27 @@ final class DisplayTopologyMonitor {
     }
 
     func refresh() {
-        var displayIDs = [CGDirectDisplayID](repeating: 0, count: 16)
-        var count: UInt32 = 0
-        guard CGGetActiveDisplayList(UInt32(displayIDs.count), &displayIDs, &count) == .success else {
-            return
-        }
-
-        var screenNames: [CGDirectDisplayID: String] = [:]
-        for screen in NSScreen.screens {
-            if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
-                screenNames[CGDirectDisplayID(num.uint32Value)] = screen.localizedName
-            }
-        }
-
-        let activeIDs = displayIDs.prefix(Int(count))
+        let ids = ExternalDisplayInspector.onlineIDs()
+        let names = Dictionary(uniqueKeysWithValues: ExternalDisplayInspector.screens().map { ($0.0,$0.1.localizedName) })
+        let destinations = ids.filter { ExternalVirtualCanvasEngine.isCanvas(CGDisplayMirrorsDisplay($0)) }
         var nextDisplays: [DisplayRect] = []
-        nextDisplays.reserveCapacity(activeIDs.count)
-
-        for id in activeIDs {
-            let bounds = CGDisplayBounds(id)
+        for id in ids {
+            let source = CGDisplayMirrorsDisplay(id)
+            let canvas = ExternalVirtualCanvasEngine.isCanvas(id)
+            if canvas && destinations.contains(where:{ CGDisplayMirrorsDisplay($0) == id }) { continue }
+            let managedMirror = destinations.contains(id)
+            guard managedMirror || (source == 0 && CGDisplayIsActive(id) != 0) else { continue }
+            let geometry = managedMirror ? source : id
+            let bounds = CGDisplayBounds(geometry)
             guard bounds.width > 0, bounds.height > 0 else { continue }
-            let isMain = CGDisplayIsMain(id) != 0
-            let isVirtual = (virtualDisplayID != 0 && id == virtualDisplayID)
-            let fallbackName = isVirtual ? "HyperDisplay" : (isMain ? "Mac 主屏" : "外接显示器")
-            let name = screenNames[id] ?? fallbackName
-            nextDisplays.append(DisplayRect(
-                kind: isVirtual ? .hyperDisplayIPad : CGDisplayIsBuiltin(id) != 0 ? .builtin : .external,
-                externalUUID: !isVirtual && CGDisplayIsBuiltin(id) == 0 ? ExternalDisplayInspector.uuid(id) : nil,
-                id: id,
-                name: name,
-                bounds: bounds,
-                isMain: isMain,
-                isVirtual: isVirtual
-            ))
+            let isVirtual = id == virtualDisplayID || (CGDisplayVendorNumber(id) == 0x1337 && CGDisplayModelNumber(id) == 0x1200)
+            let kind: DisplayRect.Kind = isVirtual ? .hyperDisplayIPad : canvas ? .hiDPICanvas : CGDisplayIsBuiltin(id) != 0 ? .builtin : .external
+            let uuid = kind == .external ? ExternalDisplayInspector.uuid(id) : nil
+            let cached = uuid.flatMap { key in displays.first { $0.externalUUID == key }?.name }
+            let product = managedMirror ? PrivateDisplayBridge.displayInfo(id)["DisplayProductName"] as? [String:String] : nil
+            let name = product?["en_US"] ?? cached ?? names[id] ?? (isVirtual ? "HyperDisplay" : kind == .builtin ? "Mac 主屏" : "外接显示器")
+            nextDisplays.append(DisplayRect(kind:kind,externalUUID:uuid,id:id,name:name,bounds:bounds,
+                isMain:CGDisplayIsMain(geometry) != 0 || CGDisplayIsMain(id) != 0,isVirtual:isVirtual))
         }
 
         if displays != nextDisplays {
@@ -206,7 +194,10 @@ final class DisplayTopologyMonitor {
             return false
         }
 
-        let completeStatus = CGCompleteDisplayConfiguration(config, .permanently)
+        // A process-owned mirror source disappears on exit. Persisting the whole
+        // arrangement while it is present would save that transient display too.
+        let hasCanvas = ExternalDisplayInspector.onlineIDs().contains(where: ExternalVirtualCanvasEngine.isCanvas)
+        let completeStatus = CGCompleteDisplayConfiguration(config, hasCanvas ? .forAppOnly : .permanently)
         guard completeStatus == .success else {
             return false
         }
@@ -217,7 +208,7 @@ final class DisplayTopologyMonitor {
 
     private func computeVirtualEdge(from list: [DisplayRect]) -> RelativeEdge? {
         guard let main = list.first(where: \.isMain),
-              let virt = list.first(where: \.isVirtual) else {
+              let virt = list.first(where: { $0.kind == .hyperDisplayIPad }) else {
             return nil
         }
 

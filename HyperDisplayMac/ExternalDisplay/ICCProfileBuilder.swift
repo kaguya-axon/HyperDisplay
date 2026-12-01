@@ -9,6 +9,17 @@ struct PanelGamut {
     static let p3 = PanelGamut(
         red: XY(0.68, 0.32), green: XY(0.265, 0.69), blue: XY(0.15, 0.06), white: XY(0.3127, 0.329))
     static let srgb = PanelGamut(red: XY(0.64, 0.33), green: XY(0.30, 0.60), blue: XY(0.15, 0.06), white: p3.white)
+    var validated: PanelGamut? {
+        let points = [red, green, blue, white]
+        guard points.allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.x + $0.y <= 1.0001 }),
+            (0.55..<0.75).contains(red.x), (0.22..<0.43).contains(red.y),
+            (0.15..<0.38).contains(green.x), (0.55..<0.82).contains(green.y),
+            (0.10..<0.23).contains(blue.x), (0.015..<0.16).contains(blue.y),
+            (0.25..<0.40).contains(white.x), (0.25..<0.42).contains(white.y), area > 0.06
+        else { return nil }
+        return self
+    }
+    var wideGamut: Bool { (coverage(of: .p3) ?? 0) >= 0.85 }
     var area: Double {
         let a = red - blue
         let b = green - blue
@@ -82,8 +93,9 @@ struct ICCProfileBuilder {
 
     init(preset: ColorPreset, adjustment a: ColorAdjustment, panel: PanelGamut?, referenceWhite: XY?) throws {
         self.preset = preset
-        let base = preset == .srgb ? PanelGamut.srgb : panel ?? .p3
-        let requestedScale = (preset == .vivid ? 0.88 : 1) - Self.adjustment(a.vibrance) * 0.09
+        let base = preset == .srgb ? PanelGamut.srgb : panel?.validated ?? .srgb
+        let requestedScale =
+            (preset == .vivid ? (base.wideGamut ? 0.90 : 0.96) : 1) - Self.adjustment(a.vibrance) * 0.09
         // Stop expanding at the boundary of the xy chromaticity triangle.
         // Permit the one-LSB rounding error of fixed-point EDID coordinates.
         var maxScale = Double.infinity

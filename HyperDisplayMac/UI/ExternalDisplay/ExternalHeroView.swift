@@ -18,7 +18,7 @@ struct ExternalHeroView: View {
             VStack(spacing: 6) {
                 HStack(spacing: 9) {
                     StatusLED(status: display.heroStatus, size: 8)
-                    Text("\(display.name) · \(display.current.compactTitle) · \(display.current.refreshHz) Hz")
+                    Text("\(display.name) · \(display.current.compactTitle) · \(display.current.refreshReadout)")
                         .font(HDFont.hero)
                         .monospacedDigit()
                         .foregroundStyle(HDTheme.textPrimary)
@@ -89,7 +89,7 @@ struct ExternalHeroView: View {
 
     @ViewBuilder
     private var chips: some View {
-        let top = Array(display.sortedDiagnoses.prefix(2))
+        let top = Array(display.chipDiagnoses.prefix(2))
         if let transientResult {
             HDChip(text: transientResult, symbol: HDSymbol.reset, tone: .info)
                 .transition(.opacity)
@@ -106,7 +106,7 @@ struct ExternalHeroView: View {
 
     @ViewBuilder
     private func actionArea(otherPending: Bool) -> some View {
-        let fixable = display.diagnoses.contains(where: \.isFixedByOptimize)
+        let fixable = needsModeChange || needsColorFix
         let blocked = otherPending || store.hasPendingConfiguration
 
         if store.hasPendingConfiguration && store.pendingChange == nil {
@@ -139,14 +139,14 @@ struct ExternalHeroView: View {
                     Label("打开显示器设置", systemImage: HDSymbol.openSettings)
                 }
                 .buttonStyle(HDPrimaryButtonStyle())
-                caption("在显示器菜单把「黑电平」设为「高」，或换用支持 DP 的 USB-C 线")
+                caption(display.limitedSignalAdvice ?? "请在显示器菜单检查「黑电平 / RGB 范围 / 色彩格式」")
             }
-        } else if display.current.isHiDPI && display.isCalibrated {
+        } else if display.isInGoodShape {
             HStack(spacing: 6) {
                 Image(systemName: HDSymbol.optimal)
                     .font(.system(size: 12))
                     .foregroundStyle(HDTheme.ledLive)
-                Text("已是最佳状态")
+                Text(display.isCalibrated ? "已是最佳状态" : "显示状态良好")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(HDTheme.textSecondary)
             }
@@ -155,24 +155,33 @@ struct ExternalHeroView: View {
         }
     }
 
-    private func optimize() {
-        if display.canOptimizeMode {
-            store.oneTapOptimize(display.id)
-        } else if display.hdrActive {
-            // No HiDPI mode to switch to: still fix the colour side, HDR first.
-            store.setHDRModeEnabled(false, on: display.id)
-        } else {
-            store.applyColorPreset(.macMatch, on: display.id)
+    /// Already-HiDPI displays (4K / 5K, or a size the user picked) keep their mode: only the colour
+    /// side is fixed, so one-tap never silently changes a chosen HiDPI size.
+    private var needsModeChange: Bool {
+        display.canOptimizeMode && !display.current.isHiDPI
+    }
+
+    private var needsColorFix: Bool {
+        display.diagnoses.contains {
+            switch $0 {
+            case .hdrActive, .bt2020OverWideICC: return true
+            case .factoryColor(let wideGamut): return wideGamut
+            case .notHiDPI, .limitedSignal, .calibrated, .hiDPIActive: return false
+            }
         }
+    }
+
+    private func optimize() {
+        store.oneTapOptimize(display.id)
     }
 
     private var optimizeCaption: String {
         let hdrNote = display.hdrActive ? "先关闭 HDR，" : ""
-        guard display.canOptimizeMode, let tier = display.recommendedTier else {
-            return display.hdrActive ? "将关闭 HDR，之后可选择「Mac 同色」" : "将应用「Mac 同色」"
+        if needsModeChange, let tier = display.recommendedTier {
+            let note = tier.path.badgeNote.map { " · \($0)" } ?? ""
+            return "将\(hdrNote)切到「\(tier.id.title) \(HDSize.text(tier.logicalSize)) HiDPI\(note)」并应用「Mac 同色」"
         }
-        let badge = tier.isHiDPI ? " HiDPI" : ""
-        return "将\(hdrNote)切到「\(tier.id.title) \(HDSize.text(tier.logicalSize))\(badge)」并应用「Mac 同色」"
+        return display.hdrActive ? "保持当前分辨率，关闭 HDR 并应用「Mac 同色」" : "保持当前分辨率，应用「Mac 同色」"
     }
 
     private func caption(_ text: String) -> some View {
@@ -184,10 +193,10 @@ struct ExternalHeroView: View {
     }
 
     private func noteTrialFinished(_ old: PendingDisplayChange) {
-        let kept = display.current.logicalSize == old.to.logicalSize && display.current.refreshHz == old.to.refreshHz
+        let kept = display.current.matchesTrial(old.to)
         guard !kept else { return }
         withAnimation(animates ? HDMotion.standard(reduceMotion: reduceMotion) : nil) {
-            transientResult = "已恢复为 \(HDSize.text(old.from.logicalSize)) · \(old.from.refreshHz) Hz"
+            transientResult = "已恢复为 \(HDSize.text(old.from.logicalSize)) · \(old.from.refreshReadout)"
         }
     }
 }

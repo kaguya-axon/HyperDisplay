@@ -41,10 +41,17 @@ struct ClarityTierCard: View {
 
             HStack(spacing: 6) {
                 plate
-                if tier.isHiDPI && tier.path == .skyLightNative {
-                    Text("原生高刷")
+                if tier.isHiDPI, let note = tier.path.badgeNote {
+                    Text(note)
                         .font(.system(size: 10))
                         .foregroundStyle(HDTheme.textTertiary)
+                        .lineLimit(1)
+                }
+                if tier.isHiDPI && tier.path == .virtualMirror {
+                    Image(systemName: HDSymbol.info)
+                        .font(.system(size: 9))
+                        .foregroundStyle(HDTheme.textTertiary)
+                        .accessibilityHidden(true)
                 }
                 Spacer(minLength: 0)
             }
@@ -92,7 +99,8 @@ struct ClarityTierCard: View {
                 .font(HDFont.readoutSmall)
                 .foregroundStyle(HDTheme.textPrimary)
                 .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .minimumScaleFactor(0.82)
+                .layoutPriority(1)
             if variants.count > 1, let index {
                 variantButton(
                     symbol: HDSymbol.chevronRight,
@@ -158,19 +166,14 @@ struct ClarityTierCard: View {
     }
 
     private var pathHelp: String {
-        guard tier.isHiDPI else { return "1× 渲染，可用空间最大，文字不如 HiDPI 锐利" }
-        switch tier.path {
-        case .skyLightNative: return "WindowServer 原生高刷 HiDPI 模式，零虚拟屏开销"
-        case .native: return "系统公开的 HiDPI 模式，2× 渲染，零额外开销"
-        case .standard: return "HiDPI 模式"
-        }
+        tier.isHiDPI ? tier.path.help : HiDPIPath.standard.help
     }
 
     private var accessibilityLabel: String {
         var parts = [tier.id.title]
         if tier.isAvailable {
             parts.append(HDSize.text(tier.logicalSize))
-            parts.append(tier.isHiDPI ? "HiDPI" : "标准")
+            parts.append(tier.isHiDPI ? (tier.path.badgeNote.map { "HiDPI \($0)" } ?? "HiDPI") : "标准")
             parts.append("\(tier.maxHz.readout) \(tier.maxHz.confidence)")
         } else {
             parts.append(tier.unavailableReason ?? "不可用")

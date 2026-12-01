@@ -28,6 +28,12 @@ enum PrivateDisplayBridge {
     private static let enabled = symbol(core, "CoreDisplay_Display_IsHDRModeEnabled", Query.self)
     private static let toggle = symbol(core, "CoreDisplay_Display_SetHDRModeEnabled", SetHDR.self)
 
+    private typealias CopyInfo = @convention(c) (UInt32) -> Unmanaged<CFDictionary>?
+    private static let copyInfo = symbol(core, "CoreDisplay_DisplayCreateInfoDictionary", CopyInfo.self)
+    static func displayInfo(_ id: UInt32) -> [String: Any] {
+        copyInfo?(id)?.takeRetainedValue() as? [String: Any] ?? [:]
+    }
+
     static func hdr(_ id: UInt32) -> (supported: Bool?, enabled: Bool?) { (supports?(id), enabled?(id)) }
     static func setHDR(_ value: Bool, _ id: UInt32) throws {
         guard enabled?(id) != value else { return }

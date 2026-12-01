@@ -54,14 +54,14 @@ struct ClaritySection: View {
         return "当前 · \(display.current.compactTitle)\(display.current.isHiDPI ? " HiDPI" : "")"
     }
 
-    /// Only when the recommended tier runs below the panel's top refresh rate.
+    /// Only when the native tier's real top refresh rate beats the recommended tier's.
     private var gameHint: String? {
         guard let recommended = display.tiers.first(where: \.isRecommended),
               let native = display.tiers.first(where: { $0.id == .native && $0.isAvailable }),
               let nativeHz = native.maxHz.value,
               recommended.id != .native else { return nil }
-        let recHz = recommended.maxHz.value ?? 0
-        guard recHz < nativeHz else { return nil }
+        // Unknown (not yet measured, e.g. a virtual canvas) never triggers the hint: no guessing.
+        guard let recHz = recommended.maxHz.value, recHz < nativeHz else { return nil }
         return "全屏游戏建议用「原生高空间」以保持 \(nativeHz) Hz"
     }
 
@@ -76,7 +76,7 @@ struct ClaritySection: View {
         HStack(spacing: 8) {
             rowLabel("刷新率", symbol: HDSymbol.refreshRate)
             if display.refreshRates.isEmpty {
-                Text("\(display.current.refreshHz) Hz")
+                Text("\(display.current.refreshReadout)")
                     .font(.system(size: 12))
                     .monospacedDigit()
                     .foregroundStyle(HDTheme.textSecondary)
